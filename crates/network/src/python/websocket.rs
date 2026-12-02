@@ -29,6 +29,7 @@ use pyo3::{Py, create_exception, exceptions::PyException, prelude::*, types::PyB
 
 use crate::{
     RECONNECTED,
+    error::SendError,
     mode::ConnectionMode,
     ratelimiter::quota::Quota,
     transport::{Message, TransportError},
@@ -39,6 +40,30 @@ use crate::{
 };
 
 create_exception!(network, WebSocketClientError, PyException);
+
+#[derive(Clone, Copy, strum::AsRefStr)]
+enum ConnectionSendErrorKind {
+    #[strum(serialize = "not active")]
+    NotActive,
+    #[strum(serialize = "connection changed")]
+    ConnectionChanged,
+    #[strum(serialize = "enqueue failed")]
+    EnqueueFailed,
+    #[strum(serialize = "write failed")]
+    WriteFailed,
+    #[strum(serialize = "write timed out")]
+    WriteTimedOut,
+    #[strum(serialize = "completion lost")]
+    CompletionLost,
+}
+
+fn connection_send_error(kind: ConnectionSendErrorKind, detail: &str) -> PyResult<()> {
+    Python::attach(|py| {
+        let error = WebSocketClientError::new_err(format!("{}: {detail}", kind.as_ref()));
+        error.value(py).setattr("kind", kind.as_ref())?;
+        Err(error)
+    })
+}
 
 #[expect(clippy::needless_pass_by_value)]
 fn to_websocket_pyerr(e: TransportError) -> PyErr {
@@ -384,6 +409,112 @@ impl WebSocketClient {
         slf.is_closed()
     }
 
+    /// Returns the epoch installed by the writer, including inside a reconnect callback.
+    #[pyo3(name = "connection_epoch")]
+    fn py_connection_epoch(&self) -> u64 {
+        self.connection_epoch()
+    }
+
+    /// Sends binary data once on the captured connection, without reconnect replay.
+    ///
+    /// Success reports a completed transport write, not receipt by the peer. Rate limits
+    /// apply to `keys`, but this method never waits for an active connection.
+    ///
+    /// # Errors
+    ///
+    /// Raises `WebSocketClientError` with a `kind` attribute. `not active`, `connection changed`
+    /// and `enqueue failed` prove no write started. `write failed`, `write timed out` and
+    /// `completion lost` leave delivery unknown and must never cause a blind resend.
+    #[pyo3(name = "send_on_connection", signature = (data, connection_epoch, keys=None))]
+    #[expect(clippy::needless_pass_by_value)]
+    fn py_send_on_connection<'py>(
+        slf: PyRef<'_, Self>,
+        data: Vec<u8>,
+        connection_epoch: u64,
+        py: Python<'py>,
+        keys: Option<Vec<String>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let rate_limiter = slf.rate_limiter.clone();
+        let writer_tx = slf.writer_tx.clone();
+        let mode = slf.connection_mode.clone();
+        let installed_epoch = slf.connection_epoch.clone();
+        let keys = keys.map(into_ustr_vec);
+
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            if !ConnectionMode::from_atomic(&mode).is_active() {
+                return connection_send_error(
+                    ConnectionSendErrorKind::NotActive,
+                    "connection is not active",
+                );
+            }
+            if installed_epoch.load(Ordering::Acquire) != connection_epoch {
+                return connection_send_error(
+                    ConnectionSendErrorKind::ConnectionChanged,
+                    "captured connection no longer owns the writer",
+                );
+            }
+
+            tokio::select! {
+                biased;
+                () = rate_limiter.await_keys_ready(keys.as_deref()) => {}
+                () = poll_until_closed(&mode) => {
+                    return connection_send_error(
+                        ConnectionSendErrorKind::NotActive,
+                        "connection closed while waiting for rate limit",
+                    );
+                }
+            }
+
+            if !ConnectionMode::from_atomic(&mode).is_active() {
+                return connection_send_error(
+                    ConnectionSendErrorKind::NotActive,
+                    "connection is not active",
+                );
+            }
+            if installed_epoch.load(Ordering::Acquire) != connection_epoch {
+                return connection_send_error(
+                    ConnectionSendErrorKind::ConnectionChanged,
+                    "captured connection no longer owns the writer",
+                );
+            }
+
+            let (response_tx, response_rx) = tokio::sync::oneshot::channel();
+            if let Err(error) = writer_tx.send(WriterCommand::SendOnConnection {
+                message: Message::Binary(data.into()),
+                connection_epoch,
+                response_tx,
+            }) {
+                return connection_send_error(
+                    ConnectionSendErrorKind::EnqueueFailed,
+                    &error.to_string(),
+                );
+            }
+
+            match response_rx.await {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(SendError::ConnectionChanged)) => connection_send_error(
+                    ConnectionSendErrorKind::ConnectionChanged,
+                    "connection changed before write",
+                ),
+                Ok(Err(SendError::Closed | SendError::Timeout)) => connection_send_error(
+                    ConnectionSendErrorKind::NotActive,
+                    "writer refused before write",
+                ),
+                Ok(Err(SendError::BrokenPipe(detail))) => {
+                    connection_send_error(ConnectionSendErrorKind::WriteFailed, &detail)
+                }
+                Ok(Err(SendError::WriteTimeout)) => connection_send_error(
+                    ConnectionSendErrorKind::WriteTimedOut,
+                    "delivery is unknown",
+                ),
+                Err(error) => connection_send_error(
+                    ConnectionSendErrorKind::CompletionLost,
+                    &error.to_string(),
+                ),
+            }
+        })
+    }
+
     /// Send bytes data to the server.
     ///
     /// # Errors
@@ -586,6 +717,7 @@ mod tests {
     use futures_util::{SinkExt, StreamExt};
     use nautilus_core::python::IntoPyObjectNautilusExt;
     use pyo3::{prelude::*, types::PyBytes};
+    use rstest::rstest;
     use tokio::{
         net::TcpListener,
         task::{self, JoinHandle},
@@ -600,9 +732,108 @@ mod tests {
     };
 
     use crate::{
+        error::SendError,
         transport::Message,
-        websocket::{MessageHandler, WebSocketClient, WebSocketConfig},
+        websocket::{MessageHandler, WebSocketClient, WebSocketConfig, types::WriterCommand},
     };
+
+    #[rstest]
+    #[case::enqueue_failed(true, None, "enqueue failed")]
+    #[case::completion_lost(false, None, "completion lost")]
+    #[case::writer_connection_changed(false, Some(SendError::ConnectionChanged), "connection changed")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn send_on_connection_distinguishes_error_kinds(
+        #[case] drop_before_send: bool,
+        #[case] writer_error: Option<SendError>,
+        #[case] expected_kind: &str,
+    ) {
+        Python::initialize();
+        let server = TestServer::setup("test-header".into(), "value".into()).await;
+        let config = WebSocketConfig::builder()
+            .url(format!("ws://127.0.0.1:{}", server.port))
+            .headers(vec![("test-header".into(), "value".into())])
+            .build()
+            .unwrap();
+        let mut client = WebSocketClient::connect(
+            config,
+            Some(std::sync::Arc::new(|_| {})),
+            None,
+            None,
+            vec![],
+            None,
+        )
+        .await
+        .unwrap();
+        let (writer_tx, mut writer_rx) = tokio::sync::mpsc::unbounded_channel();
+        client.writer_tx = writer_tx;
+        let receiver = if drop_before_send {
+            drop(writer_rx);
+            None
+        } else {
+            Some(tokio::spawn(async move {
+                let command = tokio::time::timeout(Duration::from_secs(2), writer_rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let WriterCommand::SendOnConnection {
+                    message,
+                    connection_epoch,
+                    response_tx,
+                } = command
+                else {
+                    panic!("expected an ownership-bound send");
+                };
+                assert_eq!(message, Message::Binary(b"payload".to_vec().into()));
+                assert_eq!(connection_epoch, 0);
+                if let Some(error) = writer_error {
+                    response_tx.send(Err(error)).unwrap();
+                }
+            }))
+        };
+
+        let error = tokio::task::spawn_blocking(move || {
+            Python::attach(|py| {
+                let module = PyModule::from_code(
+                    py,
+                    c"import asyncio
+async def send(client):
+    try:
+        await client.send_on_connection(b'payload', 0)
+    finally:
+        await client.disconnect()
+def run(client):
+    asyncio.run(send(client))
+",
+                    c"send_test.py",
+                    c"send_test",
+                )
+                .unwrap();
+                module
+                    .getattr("run")
+                    .unwrap()
+                    .call1((Py::new(py, client).unwrap(),))
+                    .unwrap_err()
+            })
+        })
+        .await
+        .unwrap();
+
+        if let Some(receiver) = receiver {
+            receiver.await.unwrap();
+        }
+        Python::attach(|py| {
+            assert!(error.is_instance_of::<super::WebSocketClientError>(py));
+            assert_eq!(
+                error
+                    .value(py)
+                    .getattr("kind")
+                    .unwrap()
+                    .extract::<String>()
+                    .unwrap(),
+                expected_kind,
+            );
+        });
+    }
 
     struct TestServer {
         task: JoinHandle<()>,
