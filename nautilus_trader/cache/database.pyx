@@ -215,6 +215,36 @@ cdef class CacheDatabaseAdapter(CacheDatabaseFacade):
 
         return self._backing.keys(pattern)
 
+    cpdef list[str] keys_all(self, str pattern):
+        """
+        Scan full database keys with an unprefixed glob pattern.
+
+        SCAN may return duplicates and does not provide a snapshot.
+        """
+        Condition.valid_string(pattern, "pattern")
+        return self._backing.keys_all(pattern)
+
+    cpdef object load_general(self, str key):
+        """
+        Read one local general key as bytes, or None when absent.
+
+        The adapter adds its namespace and general collection exactly once.
+        Empty values remain b""; wrong Redis types and connection failures raise.
+        """
+        Condition.valid_string(key, "key")
+        return self._backing.read_general(key)
+
+    cpdef int delete_general(self, str key) except -1:
+        """
+        Delete one local general key and return the acknowledged DEL count.
+
+        The delete follows earlier queued writes and precedes later writes.
+        A retried DEL may acknowledge zero after an unanswered DEL removed the key.
+        Terminal delivery failures raise.
+        """
+        Condition.valid_string(key, "key")
+        return self._backing.delete_general(key)
+
     cpdef dict load_all(self):
         """
         Load all cache data from the database.

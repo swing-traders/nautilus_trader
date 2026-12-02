@@ -84,6 +84,26 @@ impl RedisCacheDatabase {
         result.map_err(to_pyruntime_err)
     }
 
+    #[pyo3(name = "keys_all")]
+    fn py_keys_all(&mut self, pattern: &str) -> PyResult<Vec<String>> {
+        get_runtime()
+            .block_on(self.keys_all(pattern))
+            .map_err(to_pyruntime_err)
+    }
+
+    #[pyo3(name = "read_general")]
+    fn py_read_general(&mut self, py: Python<'_>, key: &str) -> PyResult<Option<Py<PyBytes>>> {
+        get_runtime()
+            .block_on(self.read_general(key))
+            .map(|value| value.map(|value| PyBytes::new(py, &value).unbind()))
+            .map_err(to_pyruntime_err)
+    }
+
+    #[pyo3(name = "delete_general")]
+    fn py_delete_general(&self, py: Python<'_>, key: &str) -> PyResult<u64> {
+        py.detach(|| self.delete_general(key).map_err(to_pyruntime_err))
+    }
+
     #[pyo3(name = "load_all")]
     fn py_load_all(&mut self) -> PyResult<Py<PyAny>> {
         let result = get_runtime().block_on(async {

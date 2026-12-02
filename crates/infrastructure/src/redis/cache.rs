@@ -261,6 +261,10 @@ pub enum DatabaseOperation {
     UpdateOrder,
     ReplaceList,
     Delete,
+    DeleteGeneral {
+        key: String,
+        reply: SyncSender<anyhow::Result<u64>>,
+    },
     Flush(SyncSender<()>),
     Close,
 }
@@ -449,6 +453,52 @@ impl RedisCacheDatabase {
     pub async fn keys(&mut self, pattern: &str) -> anyhow::Result<Vec<String>> {
         let pattern = format!("{}{REDIS_DELIMITER}{pattern}", self.trader_key);
         DatabaseQueries::scan_keys(&mut self.con, pattern).await
+    }
+
+    /// Scans full database keys using an unprefixed pattern.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the Redis scan fails.
+    pub async fn keys_all(&mut self, pattern: &str) -> anyhow::Result<Vec<String>> {
+        DatabaseQueries::scan_keys(&mut self.con, pattern.to_string()).await
+    }
+
+    /// Reads one local general key, preserving the difference between absent and empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if GET fails, including a non-string value.
+    pub async fn read_general(&mut self, key: &str) -> anyhow::Result<Option<Bytes>> {
+        let key = full_redis_key(
+            &self.trader_key,
+            &format!("{GENERAL}{REDIS_DELIMITER}{key}"),
+        );
+        let value: Option<Vec<u8>> = self.con.clone().get(key).await?;
+        Ok(value.map(Bytes::from))
+    }
+
+    /// Deletes one local general key in writer order, returning the acknowledged DEL count.
+    ///
+    /// A retried DEL can acknowledge zero after an earlier unanswered DEL removed the key.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if delivery fails terminally or either command channel is closed.
+    pub fn delete_general(&self, key: &str) -> anyhow::Result<u64> {
+        let (reply, reply_rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(DatabaseCommand {
+                op_type: DatabaseOperation::DeleteGeneral {
+                    key: key.to_string(),
+                    reply,
+                },
+                key: None,
+                payload: None,
+            })
+            .map_err(|e| anyhow::anyhow!("{FAILED_TX_CHANNEL}: {e}"))?;
+        blocking_recv(&reply_rx)
+            .map_err(|e| anyhow::anyhow!("delete_general channel closed: {e}"))?
     }
 
     /// Reads the value(s) associated with `key` for this trader from Redis.
@@ -730,7 +780,7 @@ async fn handle_command(
 
     match cmd.op_type {
         DatabaseOperation::Close => writer.closing = true,
-        DatabaseOperation::Flush(_) => {
+        DatabaseOperation::Flush(_) | DatabaseOperation::DeleteGeneral { .. } => {
             buffer.push_back(cmd);
             writer.drain_buffer(buffer).await;
         }
@@ -849,6 +899,7 @@ impl CacheWriter {
                 Op::Write(_) => self.deliver_writes().await,
                 Op::UpdateOrder { .. } => self.read_order(id).await,
                 Op::IndexOrder { .. } => self.index_order(id),
+                Op::DeleteGeneral { .. } => self.delete_general(id).await,
                 Op::Flush(_) => self.flush(id).await,
             }
         }
@@ -990,6 +1041,24 @@ impl CacheWriter {
             }
             Err(e) => log::error!("{e}"),
         }
+    }
+
+    async fn delete_general(&mut self, id: i64) {
+        let Some(Op::DeleteGeneral { key, .. }) = self.held.ops.get(&id) else {
+            panic!("held op {id} is not a general delete");
+        };
+        let mut pipe = redis::pipe();
+        pipe.del(key);
+        let deleted = self.until_answered::<(u64,)>(pipe).await;
+        let Some(Op::DeleteGeneral { reply, .. }) = self.held.remove(id) else {
+            panic!("held op {id} is not a general delete");
+        };
+        if deleted.is_ok() {
+            self.delivered();
+        } else {
+            self.failed();
+        }
+        let _ = reply.send(deleted.map(|(count,)| count).map_err(Into::into));
     }
 
     async fn flush(&mut self, id: i64) {
@@ -1282,7 +1351,7 @@ impl Write {
 }
 
 /// What the cache writer holds and has not yet delivered, by id in order. Consecutive writes are
-/// sent as one transaction; an order update or a flush is delivered on its own.
+/// sent as one transaction; an order update, acknowledged delete or flush is delivered on its own.
 struct Held {
     trader_key: String,
     ops: BTreeMap<i64, Op>,
@@ -1305,6 +1374,10 @@ enum Op {
         key: String,
         stored: Vec<Bytes>,
         appended: Bytes,
+    },
+    DeleteGeneral {
+        key: String,
+        reply: SyncSender<anyhow::Result<u64>>,
     },
     Flush(SyncSender<()>),
 }
@@ -1379,6 +1452,14 @@ impl Held {
     /// write drops the earlier write to its target it supersedes.
     fn push_command(&mut self, cmd: DatabaseCommand, coalesce: bool) {
         let op_type = match cmd.op_type {
+            DatabaseOperation::DeleteGeneral { key, reply } => {
+                let key = full_redis_key(
+                    &self.trader_key,
+                    &format!("{GENERAL}{REDIS_DELIMITER}{key}"),
+                );
+                self.push(Op::DeleteGeneral { key, reply }, coalesce);
+                return;
+            }
             DatabaseOperation::Flush(reply_tx) => {
                 self.push(Op::Flush(reply_tx), coalesce);
                 return;
@@ -1453,7 +1534,9 @@ impl Held {
                     log::error!("{e}");
                 }
             }
-            DatabaseOperation::Flush(_) | DatabaseOperation::Close => {
+            DatabaseOperation::DeleteGeneral { .. }
+            | DatabaseOperation::Flush(_)
+            | DatabaseOperation::Close => {
                 unreachable!("handled before the key is read")
             }
         }
@@ -1497,8 +1580,7 @@ impl Held {
         self.ops.insert(id, op);
     }
 
-    /// The keys `op` reads: an order update reads its order and rewrites every order index from
-    /// it; nothing else reads.
+    /// A delete observes its key's existence; an order update reads its order and indexes.
     fn reads(&self, op: &Op) -> Vec<String> {
         match op {
             Op::UpdateOrder { key, .. } | Op::IndexOrder { key, .. } => {
@@ -1507,6 +1589,7 @@ impl Held {
                     .map(|(index, _)| full_redis_key(&self.trader_key, index));
                 std::iter::once(key.clone()).chain(indexes).collect()
             }
+            Op::DeleteGeneral { key, .. } => vec![key.clone()],
             Op::Write(_) | Op::Flush(_) => Vec::new(),
         }
     }
@@ -2654,6 +2737,64 @@ mod tests {
         let key = "no_delimiter";
         assert!(get_collection_key(key).is_err());
     }
+
+    #[rstest]
+    #[case(false)]
+    #[case(true)]
+    fn test_general_delete_keeps_the_write_it_observes(#[case] compact: bool) {
+        let mut held = Held::new("trader-desk:alpha-001".to_string());
+        let (reply, _rx) = mpsc::sync_channel(1);
+        held.push_command(
+            DatabaseCommand::new(
+                DatabaseOperation::Insert,
+                "general:positions:ledger".to_string(),
+                Some(vec![Bytes::from_static(b"before")]),
+            ),
+            true,
+        );
+        held.push_command(
+            DatabaseCommand {
+                op_type: DatabaseOperation::DeleteGeneral {
+                    key: "positions:ledger".to_string(),
+                    reply,
+                },
+                key: None,
+                payload: None,
+            },
+            true,
+        );
+        held.push_command(
+            DatabaseCommand::new(
+                DatabaseOperation::Insert,
+                "general:positions:ledger".to_string(),
+                Some(vec![Bytes::from_static(b"after")]),
+            ),
+            true,
+        );
+        if compact {
+            held.compact();
+        }
+        assert_eq!(held.len(), 3);
+        assert_eq!(held.front_run().count(), 1);
+        assert!(matches!(
+            held.ops.get(&1),
+            Some(Op::DeleteGeneral { key, .. })
+                if key == "trader-desk:alpha-001:general:positions:ledger"
+        ));
+
+        // An unrelated replacing key still coalesces across the delete.
+        for value in [b"old".as_slice(), b"new".as_slice()] {
+            held.push_command(
+                DatabaseCommand::new(
+                    DatabaseOperation::Insert,
+                    "general:other".to_string(),
+                    Some(vec![Bytes::copy_from_slice(value)]),
+                ),
+                true,
+            );
+        }
+        assert_eq!(held.len(), 4);
+    }
 }
 
 #[cfg(target_os = "linux")] // Run Redis tests on Linux platforms only
@@ -2751,6 +2892,161 @@ mod serial_tests {
 
     fn command(op_type: DatabaseOperation, key: &str, value: impl Into<Bytes>) -> DatabaseCommand {
         DatabaseCommand::new(op_type, key.to_string(), Some(vec![value.into()]))
+    }
+
+    #[rstest]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_general_delete_orders_writes_through_reconnect_and_compaction() {
+        let mut con = redis_connection().await;
+        let proxy = RedisProxy::start().await;
+        let (tx, handle, trader_key, state) =
+            writer_through(CacheConfig::default(), database_through(&proxy));
+        let ready = format!("{trader_key}:orders:ready");
+        let key = format!("{trader_key}:general:positions:ledger");
+        let other = format!("{trader_key}:general:other");
+        tx.send(command(
+            DatabaseOperation::ReplaceList,
+            "orders:ready",
+            Bytes::from_static(b"ready"),
+        ))
+        .unwrap();
+        wait_for_list_len(&con, &ready, 1).await;
+
+        proxy.pause();
+        tx.send(command(
+            DatabaseOperation::Insert,
+            "general:positions:ledger",
+            Bytes::from_static(b"before"),
+        ))
+        .unwrap();
+        let (reply, deleted) = mpsc::sync_channel(1);
+        tx.send(DatabaseCommand {
+            op_type: DatabaseOperation::DeleteGeneral {
+                key: "positions:ledger".to_string(),
+                reply,
+            },
+            key: None,
+            payload: None,
+        })
+        .unwrap();
+        tx.send(command(
+            DatabaseOperation::Insert,
+            "general:positions:ledger",
+            Bytes::from_static(b"after"),
+        ))
+        .unwrap();
+        tx.send(command(
+            DatabaseOperation::Insert,
+            "general:other",
+            Bytes::from_static(b"keep"),
+        ))
+        .unwrap();
+        wait_until_holding(&state, 4).await;
+        assert!(matches!(deleted.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        assert_eq!(con.get::<_, Option<Bytes>>(&key).await.unwrap(), None);
+        proxy.sever();
+        proxy.resume();
+        tx.send(DatabaseCommand::close()).unwrap();
+        handle.await.unwrap();
+
+        assert_eq!(deleted.recv().unwrap().unwrap(), 1);
+        assert_eq!(
+            con.get::<_, Bytes>(&key).await.unwrap(),
+            Bytes::from_static(b"after"),
+        );
+        assert_eq!(
+            con.get::<_, Bytes>(&other).await.unwrap(),
+            Bytes::from_static(b"keep"),
+        );
+        let _: usize = con.del(&[key, other, ready]).await.unwrap();
+    }
+
+    #[rstest]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_general_delete_whose_reply_is_lost_acknowledges_the_retry_count() {
+        let mut con = redis_connection().await;
+        let proxy = RedisProxy::start().await;
+        let mut cache =
+            cache_through(&proxy, CacheConfig::default(), database_through(&proxy)).await;
+        let key = format!("{}:general:positions:ledger", cache.trader_key);
+        let _: () = con.set(&key, b"before".as_slice()).await.unwrap();
+        assert!(con.exists::<_, bool>(&key).await.unwrap());
+        let (reply, deleted) = mpsc::sync_channel(1);
+        proxy.lose_next_reply();
+        cache
+            .tx
+            .send(DatabaseCommand {
+                op_type: DatabaseOperation::DeleteGeneral {
+                    key: "positions:ledger".to_string(),
+                    reply,
+                },
+                key: None,
+                payload: None,
+            })
+            .unwrap();
+        assert_eq!(
+            tokio::task::spawn_blocking(move || deleted.recv_timeout(Duration::from_secs(10)))
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            0,
+        );
+        assert!(!con.exists::<_, bool>(&key).await.unwrap());
+        cache.close();
+    }
+
+    #[rstest]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_close_with_pending_general_delete_acknowledges_only_after_recovery() {
+        let mut con = redis_connection().await;
+        let proxy = RedisProxy::start().await;
+        let cache = cache_through(&proxy, CacheConfig::default(), database_through(&proxy)).await;
+        let key = format!("{}:general:positions:ledger", cache.trader_key);
+        let _: () = con.set(&key, b"before".as_slice()).await.unwrap();
+        let state = cache.writer.clone();
+        let (reply, deleted) = mpsc::sync_channel(1);
+        proxy.pause();
+        cache
+            .tx
+            .send(DatabaseCommand {
+                op_type: DatabaseOperation::DeleteGeneral {
+                    key: "positions:ledger".to_string(),
+                    reply,
+                },
+                key: None,
+                payload: None,
+            })
+            .unwrap();
+        wait_until_holding(&state, 1).await;
+        assert!(matches!(deleted.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        assert!(con.exists::<_, bool>(&key).await.unwrap());
+        let closed = close_on_thread(cache);
+        let elapsed = tokio::task::spawn_blocking(move || {
+            closed.recv_timeout(CLOSE_TIMEOUT + Duration::from_secs(3))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(elapsed < CLOSE_TIMEOUT + Duration::from_secs(2));
+        assert!(matches!(deleted.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        assert!(con.exists::<_, bool>(&key).await.unwrap());
+        proxy.sever();
+        proxy.resume();
+        assert_eq!(
+            tokio::task::spawn_blocking(move || deleted.recv_timeout(Duration::from_secs(10)))
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            1,
+        );
+        wait_until_async(
+            || async { state.held().await.is_none() },
+            Duration::from_secs(3),
+        )
+        .await;
+        assert!(!con.exists::<_, bool>(&key).await.unwrap());
     }
 
     async fn wait_for_list_len(con: &ConnectionManager, key: &str, len: usize) {

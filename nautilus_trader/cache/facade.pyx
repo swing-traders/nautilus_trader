@@ -83,6 +83,18 @@ cdef class CacheDatabaseFacade:
         """Abstract method (implement in subclass)."""
         raise NotImplementedError("method `load` must be implemented in the subclass")  # pragma: no cover
 
+    cpdef list[str] keys_all(self, str pattern):
+        """Abstract method (implement in subclass)."""
+        raise NotImplementedError("method `keys_all` must be implemented in the subclass")  # pragma: no cover
+
+    cpdef object load_general(self, str key):
+        """Abstract method (implement in subclass)."""
+        raise NotImplementedError("method `load_general` must be implemented in the subclass")  # pragma: no cover
+
+    cpdef int delete_general(self, str key) except -1:
+        """Abstract method (implement in subclass)."""
+        raise NotImplementedError("method `delete_general` must be implemented in the subclass")  # pragma: no cover
+
     cpdef dict load(self):
         """Abstract method (implement in subclass)."""
         raise NotImplementedError("method `load` must be implemented in the subclass")  # pragma: no cover

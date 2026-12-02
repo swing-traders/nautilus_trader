@@ -47,6 +47,11 @@ cdef class CacheFacade:
 
 # -- GENERAL --------------------------------------------------------------------------------------
 
+    @property
+    def database(self):
+        """Return the configured database facade, or None for an unbacked cache."""
+        raise NotImplementedError("property `database` must be implemented in the subclass")  # pragma: no cover
+
     cpdef bytes get(self, str key):
         """Abstract method (implement in subclass)."""
         raise NotImplementedError("method `get` must be implemented in the subclass")  # pragma: no cover

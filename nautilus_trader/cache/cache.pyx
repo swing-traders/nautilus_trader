@@ -180,6 +180,11 @@ cdef class Cache(CacheFacade):
 
         self._log.info("READY")
 
+    @property
+    def database(self) -> CacheDatabaseFacade | None:
+        """Return the configured database facade, or None for an unbacked cache."""
+        return self._database
+
 # -- COMMANDS -------------------------------------------------------------------------------------
 
     cpdef void set_specific_venue(self, Venue venue):

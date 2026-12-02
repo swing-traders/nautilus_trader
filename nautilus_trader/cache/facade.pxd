@@ -58,6 +58,9 @@ cdef class CacheDatabaseFacade:
     cpdef void close(self)
     cpdef void flush(self)
     cpdef list[str] keys(self, str pattern=*)
+    cpdef list[str] keys_all(self, str pattern)
+    cpdef object load_general(self, str key)
+    cpdef int delete_general(self, str key) except -1
     cpdef dict load_all(self)
     cpdef dict load(self)
     cpdef dict load_currencies(self)
