@@ -15,9 +15,11 @@
 
 pub mod component;
 pub mod shutdown;
+pub mod socket;
 pub mod trading;
 
 // Re-exports
 pub use component::ComponentStateChanged;
 pub use shutdown::ShutdownSystem;
+pub use socket::{SocketState, SocketStateChanged};
 pub use trading::TradingStateChanged;

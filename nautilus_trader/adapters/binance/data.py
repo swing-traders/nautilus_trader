@@ -15,7 +15,10 @@
 
 import asyncio
 import decimal
+from collections.abc import Coroutine
 from decimal import Decimal
+from functools import partial
+from typing import Any
 
 import msgspec
 import pandas as pd
@@ -44,6 +47,7 @@ from nautilus_trader.common.component import LiveClock
 from nautilus_trader.common.component import MessageBus
 from nautilus_trader.common.enums import LogColor
 from nautilus_trader.common.providers import InstrumentProvider
+from nautilus_trader.core import nautilus_pyo3
 from nautilus_trader.core.correctness import PyCondition
 from nautilus_trader.core.datetime import secs_to_millis
 from nautilus_trader.data.aggregation import BarAggregator
@@ -182,10 +186,16 @@ class BinanceCommonDataClient(LiveMarketDataClient):
         self._enum_parser = enum_parser
 
         # WebSocket API (market streams)
+        if self._binance_account_type.is_spot_or_margin:
+            endpoint_prefix = "binance-spot"
+        else:
+            endpoint_prefix = "binance-futures"
         self._ws_client = BinanceWebSocketClient(
             clock=clock,
             handler=self._handle_ws_message,
-            handler_reconnect=self._reconnect,
+            handler_reconnect=partial(
+                self._on_reconnect, endpoint=f"{endpoint_prefix}-market-streams"
+            ),
             base_url=base_url_ws,
             loop=self._loop,
             proxy_url=config.proxy_url,
@@ -195,7 +205,9 @@ class BinanceCommonDataClient(LiveMarketDataClient):
         self._ws_public_client = BinanceWebSocketClient(
             clock=clock,
             handler=self._handle_ws_message,
-            handler_reconnect=self._reconnect,
+            handler_reconnect=partial(
+                self._on_reconnect, endpoint=f"{endpoint_prefix}-public-streams"
+            ),
             base_url=base_url_ws_public or base_url_ws,
             loop=self._loop,
             proxy_url=config.proxy_url,
@@ -282,6 +294,11 @@ class BinanceCommonDataClient(LiveMarketDataClient):
                         f"{retries}/{self._max_retries} in {self._retry_delay}s",
                     )
                     await asyncio.sleep(self._retry_delay)
+
+    def _on_reconnect(self, *, endpoint: str) -> Coroutine[Any, Any, None]:
+        # Consumers must hear of the reconnect before recovery can yield to live data.
+        self._handle_socket_state(endpoint, nautilus_pyo3.SocketState.CONNECTED)
+        return self._reconnect()
 
     async def _reconnect(self) -> None:
         coros = []
@@ -688,18 +705,16 @@ class BinanceCommonDataClient(LiveMarketDataClient):
                 f"No bars returned for {request.bar_type} between "
                 f"{request.start} and {request.end}",
             )
-            return
 
         # Filter out incomplete bars where close_time >= current_time
         # Binance may return the current forming bar which should be excluded from historical data
         current_time_ns = self._clock.timestamp_ns()
         complete_bars = [bar for bar in bars if bar.ts_event < current_time_ns]
 
-        if not complete_bars:
+        if bars and not complete_bars:
             self._log.warning(
                 f"No complete bars available for {request.bar_type} (all bars were incomplete)",
             )
-            return
 
         self._handle_bars(
             request.bar_type,

@@ -77,6 +77,39 @@ def deserialize_custom_from_json(type_name: str, payload: bytes) -> CustomData: 
 # Common
 ###################################################################################################
 
+class SocketState(Enum):
+    CONNECTED = 0
+    DISCONNECTED = 1
+
+class SocketStateChanged:
+    def __init__(
+        self,
+        trader_id: TraderId,
+        client_id: ClientId,
+        venue: Venue | None,
+        endpoint: str,
+        state: SocketState,
+        event_id: UUID4,
+        ts_event: int,
+        ts_init: int,
+    ) -> None: ...
+    @property
+    def trader_id(self) -> TraderId: ...
+    @property
+    def client_id(self) -> ClientId: ...
+    @property
+    def venue(self) -> Venue | None: ...
+    @property
+    def endpoint(self) -> str: ...
+    @property
+    def state(self) -> SocketState: ...
+    @property
+    def event_id(self) -> UUID4: ...
+    @property
+    def ts_event(self) -> int: ...
+    @property
+    def ts_init(self) -> int: ...
+
 def get_exchange_rate(
     from_currency: str,
     to_currency: str,

@@ -23,6 +23,8 @@ import pytest
 from nautilus_trader.adapters.bybit.config import BybitDataClientConfig
 from nautilus_trader.adapters.bybit.constants import BYBIT_VENUE
 from nautilus_trader.adapters.bybit.data import BybitDataClient
+from nautilus_trader.common import SocketState
+from nautilus_trader.common import SocketStateChanged
 from nautilus_trader.core import nautilus_pyo3
 from nautilus_trader.core.uuid import UUID4
 from nautilus_trader.data.messages import RequestBars
@@ -298,3 +300,42 @@ async def test_request_bars_passes_limit_through(data_client_builder, monkeypatc
     # Assert
     http_client.request_bars.assert_awaited_once()
     assert http_client.request_bars.call_args.kwargs["limit"] == limit
+
+
+@pytest.mark.asyncio
+async def test_reconnect_publishes_one_socket_event_per_callback(
+    data_client_builder,
+    monkeypatch,
+    msgbus,
+):
+    client, ws_client, _, _ = data_client_builder(monkeypatch)
+    events = []
+    msgbus.subscribe("events.system.SocketStateChanged.*", events.append)
+
+    await client._connect()
+    try:
+        # Initial connection and ordinary messages are not reconnect notifications.
+        assert events == []
+        callback = ws_client.connect.call_args.kwargs["callback"]
+        callback(b"ordinary message")
+        assert events == []
+
+        callback(SocketState.CONNECTED)
+        assert len(events) == 1
+        event = events[0]
+        assert isinstance(event, SocketStateChanged)
+        assert str(event.trader_id) == str(msgbus.trader_id)
+        assert str(event.client_id) == str(client.id)
+        assert str(event.venue) == str(BYBIT_VENUE)
+        assert event.endpoint == "bybit-spot-market-streams"
+        assert event.state == SocketState.CONNECTED
+        assert event.ts_event == event.ts_init
+        assert event.ts_event > 0
+
+        callback(SocketState.CONNECTED)
+        assert len(events) == 2
+        assert events[1].event_id != event.event_id
+    finally:
+        await client._disconnect()
+
+    assert len(events) == 2

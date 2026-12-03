@@ -20,7 +20,7 @@ use std::{sync::Arc, time::Duration};
 use ahash::AHashMap;
 use dashmap::DashMap;
 use futures_util::StreamExt;
-use nautilus_common::live::get_runtime;
+use nautilus_common::{live::get_runtime, messages::system::SocketState};
 use nautilus_core::{
     AtomicMap, AtomicSet, UUID4, UnixNanos,
     python::{call_python_threadsafe, to_pyruntime_err, to_pyvalue_err},
@@ -480,6 +480,9 @@ impl BybitWebSocketClient {
                         BybitWsMessage::Reconnected => {
                             quote_cache.clear();
                             funding_cache.clear();
+                            if product_type.is_some() {
+                                send_to_python(SocketState::Connected, &call_soon, &callback);
+                            }
                             log::info!("WebSocket reconnected");
                         }
                         BybitWsMessage::Auth(_) => {

@@ -990,6 +990,14 @@ impl WebSocketClientInner {
     /// - The reconnection attempt times out.
     /// - The connection to the server fails.
     pub async fn reconnect(&mut self) -> Result<(), TransportError> {
+        self.reconnect_with_callback(None, false).await
+    }
+
+    async fn reconnect_with_callback(
+        &mut self,
+        post_reconnection: Option<&(dyn Fn() + Send + Sync)>,
+        notify_handlers: bool,
+    ) -> Result<(), TransportError> {
         log::debug!("Reconnecting");
 
         if self.is_stream_mode {
@@ -1097,6 +1105,22 @@ impl WebSocketClientInner {
         {
             log::debug!("Reconnect aborted (state changed during reconnect)");
             return Ok(());
+        }
+
+        // Queue reconnect notifications before a replacement reader can dispatch its first frame.
+        if notify_handlers {
+            if let Some(ref handler) = self.message_handler {
+                handler(Message::Text(RECONNECTED.to_string().into()));
+            }
+            if let Some(ref handler) = self.epoch_handler {
+                handler(
+                    connection_epoch,
+                    Message::Text(RECONNECTED.to_string().into()),
+                );
+            }
+        }
+        if let Some(callback) = post_reconnection {
+            callback();
         }
 
         if self.message_handler.is_some() || self.epoch_handler.is_some() {
@@ -2544,7 +2568,10 @@ impl WebSocketClient {
                     // Race reconnect against disconnect notification
                     let reconnect_result = tokio::select! {
                         biased;
-                        result = inner.reconnect() => Some(result),
+                        result = inner.reconnect_with_callback(
+                            post_reconnection.as_deref(),
+                            true,
+                        ) => Some(result),
                         () = async {
                             loop {
                                 // Enable before the check so a disconnect notify between iterations is not missed
@@ -2569,36 +2596,9 @@ impl WebSocketClient {
                             state_notify.notify_waiters();
 
                             if ConnectionMode::from_atomic(&connection_mode).is_active() {
-                                if let Some(ref handler) = inner.message_handler {
-                                    let reconnected_msg =
-                                        Message::Text(RECONNECTED.to_string().into());
-                                    handler(reconnected_msg);
-                                    log::debug!("Sent reconnected message to handler");
-                                }
-
-                                if let Some(ref handler) = inner.epoch_handler {
-                                    let connection_epoch =
-                                        inner.connection_epoch.load(Ordering::Acquire);
-                                    let reconnected_msg =
-                                        Message::Text(RECONNECTED.to_string().into());
-                                    handler(connection_epoch, reconnected_msg);
-                                    log::debug!(
-                                        "Sent reconnected message to epoch handler: \
-                                         epoch={connection_epoch}",
-                                    );
-                                }
-
-                                // TODO: Retain this legacy callback for use from Python
-                                if let Some(ref callback) = post_reconnection {
-                                    callback();
-                                    log::debug!("Called `post_reconnection` handler");
-                                }
-
                                 log::debug!("Reconnected successfully");
                             } else {
-                                log::debug!(
-                                    "Skipping post_reconnection handlers due to disconnect state"
-                                );
+                                log::debug!("Reconnect completed with an inactive transport");
                             }
                         }
                         Some(Err(e)) => {
@@ -2656,7 +2656,11 @@ impl Drop for WebSocketClient {
 #[cfg(not(all(feature = "simulation", madsim)))] // transport-layer I/O not simulated
 #[cfg(target_os = "linux")] // Only run network tests on Linux (CI stability)
 mod tests {
-    use std::{num::NonZeroU32, sync::Arc, time::Duration};
+    use std::{
+        num::NonZeroU32,
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
 
     use futures_util::{SinkExt, StreamExt};
     use rstest::rstest;
@@ -2665,7 +2669,7 @@ mod tests {
         task::{self, JoinHandle},
     };
     use tokio_tungstenite::{
-        accept_hdr_async,
+        accept_async, accept_hdr_async,
         tungstenite::{
             Message as WsMessage,
             handshake::server::{self, Callback},
@@ -2678,6 +2682,8 @@ mod tests {
         ratelimiter::quota::Quota,
         websocket::{TransportBackend, WebSocketClient, WebSocketConfig},
     };
+
+    use super::{EpochMessageHandler, Message, MessageHandler, RECONNECTED, WebSocketClientInner};
 
     struct TestServer {
         task: JoinHandle<()>,
@@ -2871,6 +2877,221 @@ mod tests {
         // Cleanup
         client.disconnect().await;
         assert!(client.is_disconnected());
+    }
+
+    #[rstest]
+    #[case::message_handler(false)]
+    #[case::epoch_handler(true)]
+    #[tokio::test]
+    async fn test_public_reconnect_does_not_send_reconnected(#[case] epoch_aware: bool) {
+        let server = TestServer::setup().await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (message_handler, epoch_handler): (
+            Option<MessageHandler>,
+            Option<EpochMessageHandler>,
+        ) = if epoch_aware {
+            (
+                None,
+                Some(Arc::new(move |epoch: u64, message: Message| {
+                    tx.send((epoch, message)).unwrap();
+                })),
+            )
+        } else {
+            (
+                Some(Arc::new(move |message: Message| {
+                    tx.send((0, message)).unwrap();
+                })),
+                None,
+            )
+        };
+        let config = WebSocketConfig {
+            url: format!("ws://127.0.0.1:{}", server.port),
+            headers: vec![("test".into(), "test".into())],
+            heartbeat: None,
+            heartbeat_msg: None,
+            reconnect_timeout_ms: Some(1_000),
+            reconnect_delay_initial_ms: Some(10),
+            reconnect_delay_max_ms: Some(10),
+            reconnect_backoff_factor: Some(1.0),
+            reconnect_jitter_ms: Some(0),
+            reconnect_max_attempts: None,
+            idle_timeout_ms: None,
+            backend: TransportBackend::Tungstenite,
+            proxy_url: None,
+        };
+        let mut inner = WebSocketClientInner::connect_url_with_handlers(
+            config,
+            message_handler,
+            epoch_handler,
+            None,
+        )
+        .await
+        .unwrap();
+        inner
+            .writer_tx
+            .send(super::WriterCommand::Send(Message::text("initial")))
+            .unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            (0, Message::text("initial")),
+        );
+
+        assert!(ConnectionMode::request_reconnect(&inner.connection_mode));
+        inner.reconnect().await.unwrap();
+        assert!(ConnectionMode::from_atomic(&inner.connection_mode).is_active());
+        assert_eq!(
+            inner
+                .connection_epoch
+                .load(std::sync::atomic::Ordering::Acquire),
+            1,
+        );
+        inner
+            .writer_tx
+            .send(super::WriterCommand::Send(Message::text("replacement")))
+            .unwrap();
+        let mut observed = Vec::new();
+        loop {
+            let received = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let replacement = received.1 == Message::text("replacement");
+            observed.push(received);
+            if replacement {
+                break;
+            }
+        }
+        drop(inner);
+
+        let expected_epoch = u64::from(epoch_aware);
+        assert_eq!(observed, [(expected_epoch, Message::text("replacement"))]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_reconnect_hook_precedes_immediate_frame_tungstenite() {
+        assert_reconnect_hook_precedes_immediate_frame(TransportBackend::Tungstenite).await;
+    }
+
+    #[cfg(feature = "transport-sockudo")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_reconnect_hook_precedes_immediate_frame_sockudo() {
+        assert_reconnect_hook_precedes_immediate_frame(TransportBackend::Sockudo).await;
+    }
+
+    async fn assert_reconnect_hook_precedes_immediate_frame(backend: TransportBackend) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (frame_sent_tx, mut frame_sent_rx) = tokio::sync::mpsc::unbounded_channel();
+        let server_task = task::spawn(async move {
+            let (connection, _) = listener.accept().await.unwrap();
+            let mut first = accept_async(connection).await.unwrap();
+            first.send(WsMessage::Text("initial".into())).await.unwrap();
+            while let Some(Ok(message)) = first.next().await {
+                if message == WsMessage::Text("close-now".into()) {
+                    first.close(None).await.unwrap();
+                    break;
+                }
+            }
+
+            let (connection, _) = listener.accept().await.unwrap();
+            let mut replacement = accept_async(connection).await.unwrap();
+            replacement
+                .send(WsMessage::Text("first-after-reconnect".into()))
+                .await
+                .unwrap();
+            frame_sent_tx.send(()).unwrap();
+            while let Some(Ok(message)) = replacement.next().await {
+                if message.is_close() {
+                    break;
+                }
+            }
+        });
+        let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (entered_tx, mut entered_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let release_rx = Mutex::new(release_rx);
+        let hook_events_tx = events_tx.clone();
+        let hook = Arc::new(move || {
+            entered_tx.send(()).unwrap();
+            task::block_in_place(|| {
+                release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+            });
+            hook_events_tx.send("hook".to_string()).unwrap();
+        });
+        let handler = Arc::new(move |message: Message| {
+            if let Message::Text(text) = message {
+                events_tx
+                    .send(String::from_utf8(text.to_vec()).unwrap())
+                    .unwrap();
+            }
+        });
+        let config = WebSocketConfig {
+            url: format!("ws://127.0.0.1:{port}"),
+            headers: vec![],
+            heartbeat: None,
+            heartbeat_msg: None,
+            reconnect_timeout_ms: Some(1_000),
+            reconnect_delay_initial_ms: Some(10),
+            reconnect_delay_max_ms: Some(10),
+            reconnect_backoff_factor: Some(1.0),
+            reconnect_jitter_ms: Some(0),
+            reconnect_max_attempts: None,
+            idle_timeout_ms: None,
+            backend,
+            proxy_url: None,
+        };
+        let client =
+            WebSocketClient::connect(config, Some(handler), None, Some(hook), vec![], None)
+                .await
+                .unwrap();
+        assert_eq!(events_rx.recv().await.unwrap(), "initial");
+        client.send_text("close-now".into(), None).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), entered_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), frame_sent_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let mut observed = Vec::new();
+        while let Ok(event) = events_rx.try_recv() {
+            observed.push(event);
+        }
+        // Hold the hook while the server's first frame is already waiting in the socket.
+        if let Ok(Some(event)) =
+            tokio::time::timeout(Duration::from_millis(200), events_rx.recv()).await
+        {
+            observed.push(event);
+        }
+        release_tx.send(()).unwrap();
+        while !observed.iter().any(|event| event == "hook")
+            || !observed
+                .iter()
+                .any(|event| event == "first-after-reconnect")
+        {
+            observed.push(
+                tokio::time::timeout(Duration::from_secs(5), events_rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+        client.disconnect().await;
+        tokio::time::timeout(Duration::from_secs(5), server_task)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(observed, [RECONNECTED, "hook", "first-after-reconnect"]);
     }
 
     #[tokio::test]

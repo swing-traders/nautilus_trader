@@ -28,6 +28,9 @@ common logging components, a high performance `Queue` and `UUID4` factory.
 from enum import Enum
 from enum import unique
 
+from nautilus_trader.core.nautilus_pyo3 import SocketState as SocketState
+from nautilus_trader.core.nautilus_pyo3 import SocketStateChanged as SocketStateChanged
+
 
 @unique
 class Environment(Enum):

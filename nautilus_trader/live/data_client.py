@@ -25,6 +25,7 @@ import functools
 from asyncio import Task
 from collections.abc import Callable
 from collections.abc import Coroutine
+from urllib.parse import quote
 from weakref import WeakSet
 
 from nautilus_trader.cache.cache import Cache
@@ -34,6 +35,7 @@ from nautilus_trader.common.config import NautilusConfig
 from nautilus_trader.common.enums import LogColor
 from nautilus_trader.common.functions import format_utc_timerange
 from nautilus_trader.common.providers import InstrumentProvider
+from nautilus_trader.core import nautilus_pyo3
 from nautilus_trader.core.correctness import PyCondition
 from nautilus_trader.data.client import DataClient
 from nautilus_trader.data.client import MarketDataClient
@@ -566,6 +568,29 @@ class LiveMarketDataClient(MarketDataClient):
             log_msg=f"subscribe: {command.data_type}",
             success_msg=f"Subscribed {command.data_type}",
             success_color=LogColor.BLUE,
+        )
+
+    def _handle_socket_state(self, endpoint: str, state: nautilus_pyo3.SocketState) -> None:
+        """
+        Publish a transport state change using the upstream socket event contract.
+        """
+        timestamp_ns = self._clock.timestamp_ns()
+        event = nautilus_pyo3.SocketStateChanged(
+            trader_id=nautilus_pyo3.TraderId(str(self._msgbus.trader_id)),
+            client_id=nautilus_pyo3.ClientId(str(self.id)),
+            venue=nautilus_pyo3.Venue(str(self.venue)) if self.venue is not None else None,
+            endpoint=endpoint,
+            state=state,
+            event_id=nautilus_pyo3.UUID4(),
+            ts_event=timestamp_ns,
+            ts_init=timestamp_ns,
+        )
+        client_topic = quote(str(self.id), safe="-_").replace(".", "%2E").replace("~", "%7E")
+        endpoint_topic = quote(endpoint, safe="-_").replace(".", "%2E").replace("~", "%7E")
+        self._msgbus.publish(
+            topic=f"events.system.SocketStateChanged.{client_topic}.{endpoint_topic}",
+            msg=event,
+            external_pub=False,
         )
 
     def subscribe_instruments(self, command: SubscribeInstruments) -> None:

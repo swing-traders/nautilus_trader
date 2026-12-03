@@ -14,6 +14,7 @@
 # -------------------------------------------------------------------------------------------------
 
 import asyncio
+from functools import partial
 from typing import Any
 
 import pandas as pd
@@ -190,7 +191,13 @@ class BybitDataClient(LiveMarketDataClient):
 
         # Connect all websocket clients
         for product_type, ws_client in self._ws_clients.items():
-            await ws_client.connect(loop_=self._loop, callback=self._handle_msg)
+            await ws_client.connect(
+                loop_=self._loop,
+                callback=partial(
+                    self._handle_msg,
+                    endpoint=f"bybit-{product_type.name.lower()}-market-streams",
+                ),
+            )
             await ws_client.wait_until_active(timeout_secs=10.0)
             self._log.info(f"Connected to {product_type.name} websocket", LogColor.BLUE)
 
@@ -877,8 +884,12 @@ class BybitDataClient(LiveMarketDataClient):
         )
         self._handle_forward_prices(forward_prices, request.id, request.params or {})
 
-    def _handle_msg(self, msg: Any) -> None:
+    def _handle_msg(self, msg: Any, *, endpoint: str) -> None:
         try:
+            if isinstance(msg, nautilus_pyo3.SocketState):
+                self._handle_socket_state(endpoint, msg)
+                return
+
             # Handle pycapsule data from Rust (market data)
             if nautilus_pyo3.is_pycapsule(msg):
                 # The capsule will fall out of scope at the end of this method,

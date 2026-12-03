@@ -239,7 +239,11 @@ class BinanceWebSocketClient:
             config=config,
             handler=self._handler,
             ping_handler=lambda raw: self._handle_ping(client_id, raw),
-            post_reconnection=lambda: self._handle_reconnect(client_id),
+            # The native reconnect hook runs on its transport thread.
+            post_reconnection=lambda: self._loop.call_soon_threadsafe(
+                self._handle_reconnect,
+                client_id,
+            ),
         )
         self._is_connecting[client_id] = False
         self._log.info(f"ws-client {client_id}: Connected to {self._base_url}", LogColor.BLUE)
