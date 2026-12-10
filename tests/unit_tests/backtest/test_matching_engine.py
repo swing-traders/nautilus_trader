@@ -4894,6 +4894,61 @@ class TestOrderMatchingEngineL1TradeOnlyPassiveSide:
         assert self._fills() == [(Price.from_str("1000.00"), Quantity.from_str("1.000"))]
         assert order.status == OrderStatus.PARTIALLY_FILLED
 
+    @pytest.mark.parametrize("with_quote", [False, True])
+    @pytest.mark.parametrize(
+        ("side", "aggressor", "seed", "trigger"),
+        [
+            (OrderSide.BUY, AggressorSide.SELLER, 1010.00, 1020.00),
+            (OrderSide.SELL, AggressorSide.BUYER, 990.00, 980.00),
+        ],
+    )
+    def test_stop_triggers_on_trade_passive_side_only_without_quote(
+        self,
+        side: OrderSide,
+        aggressor: AggressorSide,
+        seed: float,
+        trigger: float,
+        with_quote: bool,
+    ) -> None:
+        engine = self._engine()
+        if with_quote:
+            engine.process_quote_tick(
+                TestDataStubs.quote_tick(
+                    instrument=self.instrument,
+                    bid_price=990.00,
+                    ask_price=1010.00,
+                ),
+            )
+        else:
+            self._trade(engine, aggressor, seed, 10.0)
+
+        order = StopMarketOrder(
+            trader_id=TestIdStubs.trader_id(),
+            strategy_id=TestIdStubs.strategy_id(),
+            instrument_id=self.instrument.id,
+            client_order_id=TestIdStubs.client_order_id(),
+            order_side=side,
+            quantity=Quantity.from_str("1.000"),
+            trigger_price=Price(trigger, 2),
+            trigger_type=TriggerType.DEFAULT,
+            init_id=TestIdStubs.uuid(),
+            ts_init=0,
+        )
+        TestExecStubs.make_submitted_order(order)
+        self.orders[order.client_order_id] = order
+        engine.process_order(order, self.account_id)
+
+        # A print at the trigger from the side that moves the stop's passive side
+        self._trade(engine, aggressor, trigger, 10.0)
+
+        if with_quote:
+            # The quote, not the print, still defines the passive side
+            assert order.status == OrderStatus.ACCEPTED
+            assert self._fills() == []
+        else:
+            assert order.status == OrderStatus.FILLED
+            assert self._fills() == [(Price(trigger, 2), Quantity.from_str("1.000"))]
+
 
 class TestOrderMatchingEngineMarketOrderAcks:
     """
