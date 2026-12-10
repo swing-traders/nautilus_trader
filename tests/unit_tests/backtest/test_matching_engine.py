@@ -46,12 +46,14 @@ from nautilus_trader.model.enums import LiquiditySide
 from nautilus_trader.model.enums import MarketStatusAction
 from nautilus_trader.model.enums import OmsType
 from nautilus_trader.model.enums import OrderSide
+from nautilus_trader.model.enums import OrderStatus
 from nautilus_trader.model.enums import PriceType
 from nautilus_trader.model.enums import TimeInForce
 from nautilus_trader.model.enums import TrailingOffsetType
 from nautilus_trader.model.enums import TriggerType
 from nautilus_trader.model.events import OrderAccepted
 from nautilus_trader.model.events import OrderCanceled
+from nautilus_trader.model.events import OrderEvent
 from nautilus_trader.model.events import OrderFilled
 from nautilus_trader.model.events import OrderModifyRejected
 from nautilus_trader.model.events import OrderRejected
@@ -4724,6 +4726,173 @@ def test_modify_partially_filled_limit_order_crosses_new_book_level(
     assert filled_events[0].last_px == Price.from_str(second_level_price), (
         f"Fill price should be {second_level_price}, was {filled_events[0].last_px}"
     )
+
+
+class TestOrderMatchingEngineL1TradeOnlyPassiveSide:
+    """
+    On an L1 book fed only trade ticks, the latest trade defines the passive side of the
+    matching core, as it defines the book (upstream #5573).
+    """
+
+    def setup(self):
+        self.clock = TestClock()
+        self.msgbus = MessageBus(
+            trader_id=TestIdStubs.trader_id(),
+            clock=self.clock,
+        )
+        self.instrument = _ETHUSDT_PERP_BINANCE
+        self.account_id = TestIdStubs.account_id()
+        self.cache = TestComponentStubs.cache()
+        self.cache.add_instrument(self.instrument)
+        self.orders: dict[ClientOrderId, LimitOrder] = {}
+        self.messages: list[Any] = []
+        self.msgbus.register("ExecEngine.process", self._on_event)
+        self.ts = 0
+
+    def _on_event(self, event: Any) -> None:
+        self.messages.append(event)
+        if isinstance(event, OrderEvent) and event.client_order_id in self.orders:
+            self.orders[event.client_order_id].apply(event)
+
+    def _engine(self, liquidity_consumption: bool = False) -> OrderMatchingEngine:
+        return OrderMatchingEngine(
+            instrument=self.instrument,
+            raw_id=0,
+            fill_model=FillModel(),
+            fee_model=MakerTakerFeeModel(),
+            book_type=BookType.L1_MBP,
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.MARGIN,
+            reject_stop_orders=False,
+            trade_execution=True,
+            liquidity_consumption=liquidity_consumption,
+            msgbus=self.msgbus,
+            cache=self.cache,
+            clock=self.clock,
+        )
+
+    def _trade(
+        self,
+        engine: OrderMatchingEngine,
+        side: AggressorSide,
+        price: float,
+        size: float = 1.0,
+    ) -> None:
+        self.ts += 1
+        tick = TestDataStubs.trade_tick(
+            instrument=self.instrument,
+            price=price,
+            size=size,
+            aggressor_side=side,
+            ts_event=self.ts,
+            ts_init=self.ts,
+        )
+        engine.process_trade_tick(tick)
+
+    def _limit(
+        self,
+        engine: OrderMatchingEngine,
+        side: OrderSide,
+        price: str,
+        qty: str,
+    ) -> LimitOrder:
+        order = TestExecStubs.limit_order(
+            instrument=self.instrument,
+            order_side=side,
+            price=Price.from_str(price),
+            quantity=Quantity.from_str(qty),
+            client_order_id=TestIdStubs.client_order_id(len(self.orders) + 1),
+        )
+        self.orders[order.client_order_id] = order
+        engine.process_order(order, self.account_id)
+        # The exchange settles each command batch with a plain iterate
+        engine.iterate(self.ts)
+        return order
+
+    def _fills(self) -> list[tuple[Price, Quantity]]:
+        return [(m.last_px, m.last_qty) for m in self.messages if isinstance(m, OrderFilled)]
+
+    @pytest.mark.parametrize(
+        ("side", "aggressor", "prints", "limit", "crossing_print"),
+        [
+            # Seller prints above an earlier seller print, a BUY between them
+            (OrderSide.BUY, AggressorSide.SELLER, [1010.00, 1011.00, 1011.00], "1010.58", 1010.00),
+            # Buyer prints below an earlier buyer print, a SELL between them
+            (OrderSide.SELL, AggressorSide.BUYER, [1010.00, 1009.00, 1009.00], "1009.42", 1010.00),
+        ],
+    )
+    def test_limit_between_last_print_and_earlier_passive_price_rests_untagged(
+        self,
+        side: OrderSide,
+        aggressor: AggressorSide,
+        prints: list[float],
+        limit: str,
+        crossing_print: float,
+    ) -> None:
+        engine = self._engine()
+        for px in prints:
+            self._trade(engine, aggressor, px)
+
+        order = self._limit(engine, side, limit, "3.000")
+
+        # Rests: no fill, no rejection, and not tagged a taker by a crossing test the book contradicts
+        assert order.status == OrderStatus.ACCEPTED
+        assert self._fills() == []
+        assert not any(isinstance(m, OrderRejected) for m in self.messages)
+        assert order.liquidity_side == LiquiditySide.NO_LIQUIDITY_SIDE
+
+        # Fills on the first print at or through its price, as a maker at its own price
+        self._trade(engine, aggressor, crossing_print)
+        assert order.status == OrderStatus.FILLED
+        assert all(px == Price.from_str(limit) for px, _ in self._fills())
+        assert order.liquidity_side == LiquiditySide.MAKER
+
+    @pytest.mark.parametrize(
+        ("side", "aggressor", "far_prints"),
+        [
+            (OrderSide.BUY, AggressorSide.SELLER, [1025.00, 1030.00]),
+            (OrderSide.SELL, AggressorSide.BUYER, [975.00, 970.00]),
+        ],
+    )
+    @pytest.mark.parametrize("liquidity_consumption", [False, True])
+    def test_partial_fill_at_limit_does_not_refill_on_far_side_prints(
+        self,
+        side: OrderSide,
+        aggressor: AggressorSide,
+        far_prints: list[float],
+        liquidity_consumption: bool,
+    ) -> None:
+        engine = self._engine(liquidity_consumption=liquidity_consumption)
+        if side == OrderSide.BUY:
+            self._trade(engine, aggressor, 1010.00)
+        else:
+            self._trade(engine, aggressor, 990.00)
+        order = self._limit(engine, side, "1000.00", "3.000")
+
+        # One lot prints exactly at the limit: a one-lot fill, the remainder rests
+        self._trade(engine, aggressor, 1000.00, 1.0)
+        assert self._fills() == [(Price.from_str("1000.00"), Quantity.from_str("1.000"))]
+
+        # Prints on the far side of the limit must not fill the remainder at an earlier print's price
+        for px in far_prints:
+            self._trade(engine, aggressor, px, 1.0)
+        assert self._fills() == [(Price.from_str("1000.00"), Quantity.from_str("1.000"))]
+        assert order.status == OrderStatus.PARTIALLY_FILLED
+
+    def test_quote_context_still_restores_passive_side_from_quote(self) -> None:
+        engine = self._engine()
+        engine.process_quote_tick(
+            TestDataStubs.quote_tick(
+                instrument=self.instrument, bid_price=990.00, ask_price=1010.00
+            ),
+        )
+        self._trade(engine, AggressorSide.SELLER, 1010.00)
+        order = self._limit(engine, OrderSide.BUY, "1000.00", "3.000")
+        self._trade(engine, AggressorSide.SELLER, 1000.00, 1.0)
+        self._trade(engine, AggressorSide.SELLER, 1025.00, 1.0)
+
+        assert self._fills() == [(Price.from_str("1000.00"), Quantity.from_str("1.000"))]
+        assert order.status == OrderStatus.PARTIALLY_FILLED
 
 
 class TestOrderMatchingEngineMarketOrderAcks:

@@ -5086,13 +5086,17 @@ cdef class OrderMatchingEngine:
                 f"invalid `AggressorSide` for trade execution, was {aggressor_side_str}",  # pragma: no cover
             )
 
-        # Transient override: temporarily drag the opposite side to the trade price
+        # Transient override: temporarily drag the opposite side to the trade price. Without an L1
+        # quote the latest trade defines the passive side, so it takes the trade price outright
+        # rather than keeping an earlier trade's (upstream 77a083e431, #5573); the L1 restore
+        # below leaves it there, so the core's passive side equals the book's
         original_bid = self._core.bid_raw
         original_ask = self._core.ask_raw
+        cdef bint l1_trade_only = self.book_type == BookType.L1_MBP and not self._has_quote_context
 
-        if aggressor_side == AggressorSide.SELLER and price_raw < original_ask:
+        if aggressor_side == AggressorSide.SELLER and (l1_trade_only or price_raw < original_ask):
             self._core.set_ask_raw(price_raw)
-        elif aggressor_side == AggressorSide.BUYER and price_raw > original_bid:
+        elif aggressor_side == AggressorSide.BUYER and (l1_trade_only or price_raw > original_bid):
             self._core.set_bid_raw(price_raw)
         elif aggressor_side == AggressorSide.NO_AGGRESSOR:
             # Set both sides to trade price so both BUY and SELL orders can match
