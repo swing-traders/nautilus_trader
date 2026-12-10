@@ -39,6 +39,13 @@ class TestBinanceCoreFunctions:
             ("ETHUSDT-PERP", "ETHUSDT"),
             ("BNBUSDT-PERP", "BNBUSDT"),
             ("BTCBUSD-PERP", "BTCBUSD"),
+            ("BTCUSDC-PERP", "BTCUSDC"),
+            ("ETHBTC-PERP", "ETHBTC"),
+            ("BTCUSD1-PERP", "BTCUSD1"),
+            ("ETHUSD1-PERP", "ETHUSD1"),
+            ("SPCXUSD1-PERP", "SPCXUSD1"),
+            ("BTCU-PERP", "BTCU"),
+            ("ETHU-PERP", "ETHU"),
             # Short-base linear perpetuals
             ("AIUSDT-PERP", "AIUSDT"),
             # COIN-M (inverse) perpetuals: replace -PERP with _PERP
@@ -64,13 +71,49 @@ class TestBinanceCoreFunctions:
             # Linear perpetuals round-trip
             ("BTCUSDT", BinanceAccountType.USDT_FUTURES, "BTCUSDT-PERP"),
             ("ETHUSDT", BinanceAccountType.USDT_FUTURES, "ETHUSDT-PERP"),
+            ("BTCUSDC", BinanceAccountType.USDT_FUTURES, "BTCUSDC-PERP"),
+            ("ETHBTC", BinanceAccountType.USDT_FUTURES, "ETHBTC-PERP"),
+            ("BTCUSD1", BinanceAccountType.USDT_FUTURES, "BTCUSD1-PERP"),
+            ("ETHUSD1", BinanceAccountType.USDT_FUTURES, "ETHUSD1-PERP"),
+            ("SPCXUSD1", BinanceAccountType.USDT_FUTURES, "SPCXUSD1-PERP"),
+            ("BTCU", BinanceAccountType.USDT_FUTURES, "BTCU-PERP"),
+            ("ETHU", BinanceAccountType.USDT_FUTURES, "ETHU-PERP"),
+            # Delivery contracts retain the underscore and date.
+            ("BTCUSDT_250328", BinanceAccountType.USDT_FUTURES, "BTCUSDT_250328"),
+            ("BTCUSD_250328", BinanceAccountType.COIN_FUTURES, "BTCUSD_250328"),
             # Spot: no suffix added
             ("BTCUSDT", BinanceAccountType.SPOT, "BTCUSDT"),
+            ("BTCUSD1", BinanceAccountType.SPOT, "BTCUSD1"),
+            ("BTCUSD1", BinanceAccountType.MARGIN, "BTCUSD1"),
+            ("BTCUSD1", BinanceAccountType.ISOLATED_MARGIN, "BTCUSD1"),
         ],
     )
     def test_parse_as_nautilus(self, symbol, account_type, expected):
         result = BinanceSymbol(symbol).parse_as_nautilus(account_type)
         assert result == expected
+
+    @pytest.mark.parametrize(
+        ("symbol", "account_type"),
+        [
+            ("BTCUSDT", BinanceAccountType.USDT_FUTURES),
+            ("BTCUSDC", BinanceAccountType.USDT_FUTURES),
+            ("ETHBTC", BinanceAccountType.USDT_FUTURES),
+            ("BTCUSD1", BinanceAccountType.USDT_FUTURES),
+            ("ETHUSD1", BinanceAccountType.USDT_FUTURES),
+            ("SPCXUSD1", BinanceAccountType.USDT_FUTURES),
+            ("BTCU", BinanceAccountType.USDT_FUTURES),
+            ("ETHU", BinanceAccountType.USDT_FUTURES),
+            ("BTCUSD_PERP", BinanceAccountType.COIN_FUTURES),
+            ("BTCUSDT_250328", BinanceAccountType.USDT_FUTURES),
+            ("BTCUSD_250328", BinanceAccountType.COIN_FUTURES),
+        ],
+    )
+    def test_futures_symbol_round_trip(self, symbol, account_type):
+        nautilus_symbol = BinanceSymbol(symbol).parse_as_nautilus(account_type)
+        venue_symbol = BinanceSymbol(nautilus_symbol)
+
+        assert venue_symbol == symbol
+        assert venue_symbol.parse_as_nautilus(account_type) == nautilus_symbol
 
     def test_convert_symbols_list_to_json_array(self):
         # Arrange

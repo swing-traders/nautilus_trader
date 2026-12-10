@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import json
+import re
 
 from nautilus_trader.adapters.binance.common.enums import BinanceAccountType
 from nautilus_trader.core.correctness import PyCondition
@@ -25,8 +26,8 @@ from nautilus_trader.core.correctness import PyCondition
 # HTTP responses
 ################################################################################
 
-# Stablecoin quote assets used to identify linear (USDT-M) perpetuals
-_LINEAR_QUOTES = ("USDT", "BUSD", "TUSD", "FDUSD", "USDC", "DAI")
+# Quote assets used to identify USD-M perpetuals
+_LINEAR_QUOTES = ("USDT", "BUSD", "TUSD", "FDUSD", "USDC", "DAI", "BTC", "USD1", "U")
 
 
 class BinanceSymbol(str):
@@ -58,8 +59,8 @@ class BinanceSymbol(str):
         if account_type.is_spot_or_margin:
             return str(self)
 
-        # Parse Futures symbol
-        if self[-1].isdigit():
+        # Delivery contracts append _YYMMDD; quote assets can end in a digit.
+        if re.search(r"_[0-9]{6}$", self):
             return str(self)  # Deliverable
         if self.endswith("_PERP"):
             return str(self).replace("_", "-")
