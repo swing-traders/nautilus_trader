@@ -3232,6 +3232,104 @@ mod general_tests {
         ])
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_rust_loader_raises_for_non_string_general_keys() {
+        use std::{io::Write, net::TcpListener};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let peer = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut parser = redis::Parser::new();
+            let mut commands = Vec::new();
+
+            loop {
+                let redis::Value::Array(arguments) = parser.parse_value(&mut stream).unwrap()
+                else {
+                    panic!("expected a Redis command");
+                };
+                let arguments = arguments
+                    .into_iter()
+                    .map(|argument| {
+                        let redis::Value::BulkString(value) = argument else {
+                            panic!("expected a command argument");
+                        };
+                        String::from_utf8(value).unwrap()
+                    })
+                    .collect::<Vec<_>>();
+                let response = match arguments[0].as_str() {
+                    "CLIENT" | "SELECT" => "+OK\r\n".to_string(),
+                    "PING" => "+PONG\r\n".to_string(),
+                    "INFO" => {
+                        let info = "redis_version:7.2.0\r\n";
+                        format!("${}\r\n{info}\r\n", info.len())
+                    }
+                    "SCAN" => {
+                        let key = "trader-TESTER-000:general:document";
+                        format!("*2\r\n$1\r\n0\r\n*1\r\n${}\r\n{key}\r\n", key.len())
+                    }
+                    "TYPE" => "+list\r\n".to_string(),
+                    "GET" => "-WRONGTYPE general document is not a string\r\n".to_string(),
+                    command => panic!("unexpected Redis command: {command}"),
+                };
+                let done = arguments[0] == "GET";
+                commands.push(arguments);
+                stream.write_all(response.as_bytes()).unwrap();
+
+                if done {
+                    return commands;
+                }
+            }
+        });
+        let con = create_redis_connection(
+            CACHE_READ,
+            &RedisCacheConfig {
+                port: Some(port),
+                connection_timeout: 1,
+                response_timeout: 1,
+                number_of_retries: 0,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let (writer, _) = WriterState::new();
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let database = RedisCacheDatabaseAdapter {
+            database: RedisCacheDatabase {
+                con,
+                trader_id: TraderId::from("TESTER-000"),
+                trader_key: "trader-TESTER-000".to_string(),
+                encoding: SerializationEncoding::MsgPack,
+                bulk_read_batch_size: None,
+                config: CacheConfig::default(),
+                tx,
+                handle: None,
+                writer,
+            },
+        };
+        assert!(database.database.keys_general("").unwrap().is_empty());
+        assert!(
+            database
+                .load()
+                .unwrap_err()
+                .to_string()
+                .contains("WRONGTYPE")
+        );
+        let commands = peer.join().unwrap();
+        assert!(commands.iter().any(|arguments| arguments[0] == "SCAN"));
+        assert_eq!(
+            commands.last().unwrap(),
+            &vec![
+                "GET".to_string(),
+                "trader-TESTER-000:general:document".to_string()
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn test_general_scan_escapes_namespace_and_filters_prefix_literally() {
         let namespace = r"trader-desk:[a]*?\-001:general:";

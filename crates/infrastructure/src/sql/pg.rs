@@ -706,7 +706,7 @@ async fn migrate_general_owners_on(
         let original = e;
 
         if let Err(e) = connection.execute_migration("ROLLBACK;", None).await {
-            anyhow::bail!("{original}; rollback failed: {e}");
+            anyhow::bail!("{original:#}; rollback failed: {e}");
         }
         return Err(original);
     }
@@ -866,7 +866,8 @@ mod tests {
                 .fail_prefix
                 .is_some_and(|prefix| statement.starts_with(prefix))
             {
-                anyhow::bail!("query refused");
+                let e = anyhow::anyhow!("migration detail").context("query refused");
+                return Err(e);
             }
             Ok(())
         }
@@ -955,7 +956,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(
             e.to_string(),
-            "query refused; rollback failed: rollback refused"
+            "query refused: migration detail; rollback failed: rollback refused"
         );
         assert_eq!(
             connection.statements.last().unwrap(),
