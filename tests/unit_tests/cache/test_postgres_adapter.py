@@ -33,6 +33,19 @@ class PostgresBridgeDouble:
         self.connected.append((str(trader_id), json.loads(config_json)))
         return self
 
+    def keys_general_all(self, prefix=""):
+        from nautilus_trader.core import nautilus_pyo3
+
+        return [(nautilus_pyo3.TraderId("OTHER-002"), key) for key in self.keys_general(prefix)]
+
+    def load_general_for(self, trader_id, key):
+        assert str(trader_id) == "OTHER-002"
+        return self.load_general(key)
+
+    def delete_general_for(self, trader_id, key):
+        assert str(trader_id) == "OTHER-002"
+        return self.delete_general(key)
+
     def close(self):
         self.closed += 1
 
@@ -115,3 +128,17 @@ def test_postgres_adapter_refuses_instance_namespace_before_connect(monkeypatch)
             CacheConfig(use_instance_id=True),
         )
     assert backing.connected == []
+
+
+def test_postgres_addressed_facade_converts_native_owners(monkeypatch):
+    backing = PostgresBridgeDouble()
+    backing.values["document"] = b""
+    monkeypatch.setattr(adapter, "PostgresCacheDatabase", backing)
+    database = adapter.CachePostgresAdapter(TraderId("FIRST-001"), CacheConfig())
+    other = TraderId("OTHER-002")
+    assert database.trader_id == TraderId("FIRST-001")
+    assert database.keys_general_all() == [(other, "document")]
+    assert database.load_general_for(other, "document") == b""
+    assert database.delete_general_for(other, "document") == 1
+    with pytest.raises(AttributeError):
+        database.trader_id = other

@@ -686,9 +686,32 @@ pub async fn get_pg_cache_database(trader_id: TraderId) -> anyhow::Result<Postgr
 
 #[async_trait::async_trait]
 impl CacheDatabaseAdapter for PostgresCacheDatabase {
-    fn load_general(&self, key: &str) -> anyhow::Result<Option<Bytes>> {
+    fn trader_id(&self) -> TraderId {
+        self.trader_id
+    }
+
+    fn keys_general_all(&self, prefix: &str) -> anyhow::Result<Vec<(TraderId, String)>> {
         let pool = self.pool.clone();
-        let trader_id = self.trader_id;
+        let prefix = prefix.to_string();
+        let timeout = self.response_timeout;
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+
+        get_runtime().spawn(async move {
+            let result =
+                with_response_timeout(timeout, DatabaseQueries::keys_general_all(&pool, &prefix))
+                    .await;
+            let _ = tx.send(result);
+        });
+        blocking_recv(&rx)?
+    }
+
+    fn load_general(&self, key: &str) -> anyhow::Result<Option<Bytes>> {
+        self.load_general_for(&self.trader_id, key)
+    }
+
+    fn load_general_for(&self, trader_id: &TraderId, key: &str) -> anyhow::Result<Option<Bytes>> {
+        let pool = self.pool.clone();
+        let trader_id = *trader_id;
         let key = key.to_string();
         let timeout = self.response_timeout;
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
@@ -706,9 +729,13 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
     }
 
     fn delete_general(&self, key: &str) -> anyhow::Result<u64> {
+        self.delete_general_for(&self.trader_id, key)
+    }
+
+    fn delete_general_for(&self, trader_id: &TraderId, key: &str) -> anyhow::Result<u64> {
         let (reply, rx) = std::sync::mpsc::sync_channel(1);
         self.tx.send(DatabaseQuery::DeleteGeneral {
-            trader_id: self.trader_id,
+            trader_id: *trader_id,
             key: key.to_string(),
             reply,
         })?;

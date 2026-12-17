@@ -24,6 +24,7 @@ pub mod quote;
 pub mod refs;
 
 mod bounded;
+mod database_view;
 mod error;
 mod index;
 mod position;
@@ -44,6 +45,8 @@ use bounded::BoundedVecDeque;
 use bytes::Bytes;
 pub use config::CacheConfig; // Re-export
 use database::{CacheDatabaseAdapter, CacheMap};
+pub use database_view::CacheDatabaseView;
+pub(crate) use database_view::CacheDatabaseViewError;
 pub use error::{
     ACCOUNT_NOT_FOUND, AccountLookupError, CURRENCY_NOT_FOUND, CurrencyLookupError,
     INSTRUMENT_NOT_FOUND, InstrumentLookupError, ORDER_BOOK_NOT_FOUND, ORDER_LIST_NOT_FOUND,
@@ -2185,6 +2188,7 @@ pub struct Cache {
     config: CacheConfig,
     index: CacheIndex,
     database: Option<Box<dyn CacheDatabaseAdapter>>,
+    disposed: bool,
     general: AHashMap<String, Bytes>,
     currencies: AHashMap<Ustr, Currency>,
     instruments: AHashMap<InstrumentId, InstrumentAny>,
@@ -2216,6 +2220,7 @@ impl Debug for Cache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct(stringify!(Cache))
             .field("config", &self.config)
+            .field("disposed", &self.disposed)
             .field("index", &self.index)
             .field("general", &self.general)
             .field("currencies", &self.currencies)
@@ -2271,6 +2276,7 @@ impl Cache {
             config,
             index: CacheIndex::default(),
             database,
+            disposed: false,
             general: AHashMap::new(),
             currencies: AHashMap::new(),
             instruments: AHashMap::new(),
@@ -3917,6 +3923,7 @@ impl Cache {
     ///
     /// If closing the database connection fails, an error is logged.
     pub fn dispose(&mut self) {
+        self.disposed = true;
         self.reset();
 
         if let Some(database) = &mut self.database
@@ -3955,6 +3962,17 @@ impl Cache {
             database.add(key.to_string(), value)?;
         }
         Ok(())
+    }
+
+    /// Returns a borrowed database-wide view of general documents.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the cache has no database or has been disposed.
+    pub fn database_view(&mut self) -> anyhow::Result<CacheDatabaseView<'_>> {
+        anyhow::ensure!(self.database.is_some(), CacheDatabaseViewError::NoDatabase);
+        anyhow::ensure!(!self.disposed, CacheDatabaseViewError::Closed);
+        Ok(CacheDatabaseView::new(self))
     }
 
     /// Deletes a general document, evicting memory only after backend acknowledgement.

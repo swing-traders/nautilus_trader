@@ -51,6 +51,7 @@ pub struct DatabaseQueries;
 
 #[async_trait::async_trait]
 trait GeneralConnection {
+    async fn owner_keys(&self, statement: &str) -> anyhow::Result<Vec<(String, String)>>;
     async fn upsert(
         &self,
         statement: &str,
@@ -77,6 +78,12 @@ trait GeneralConnection {
 
 #[async_trait::async_trait]
 impl GeneralConnection for PgPool {
+    async fn owner_keys(&self, statement: &str) -> anyhow::Result<Vec<(String, String)>> {
+        Ok(sqlx::query_as(sqlx::AssertSqlSafe(statement))
+            .fetch_all(self)
+            .await?)
+    }
+
     async fn value(
         &self,
         statement: &str,
@@ -221,7 +228,47 @@ async fn keys_general_on(
     Ok(keys)
 }
 
+async fn all_general_keys_on(
+    connection: &impl GeneralConnection,
+    prefix: &str,
+) -> anyhow::Result<Vec<(TraderId, String)>> {
+    let rows = connection
+        .owner_keys("SELECT trader_id,id FROM public.general")
+        .await?;
+    let mut keys = Vec::new();
+
+    for (owner, key) in rows {
+        let Ok(owner) = TraderId::new_checked(owner) else {
+            continue;
+        };
+
+        if key.starts_with(prefix) {
+            keys.push((owner, key));
+        }
+    }
+    keys.sort_by(|left, right| {
+        left.0
+            .as_str()
+            .cmp(right.0.as_str())
+            .then_with(|| left.1.cmp(&right.1))
+    });
+    keys.dedup();
+    Ok(keys)
+}
+
 impl DatabaseQueries {
+    /// Lists stored owner/key pairs without selecting document values.
+    ///
+    /// # Errors
+    ///
+    /// Returns database query errors.
+    pub async fn keys_general_all(
+        pool: &PgPool,
+        prefix: &str,
+    ) -> anyhow::Result<Vec<(TraderId, String)>> {
+        all_general_keys_on(pool, prefix).await
+    }
+
     /// Truncates all tables in the cache database via the provided Postgres `pool`.
     ///
     /// # Errors
@@ -1751,6 +1798,45 @@ impl DatabaseQueries {
 
 #[cfg(test)]
 mod general_tests {
+
+    #[tokio::test]
+    async fn test_global_keys_select_owners_without_values_and_filter_invalid_rows() {
+        let connection = ConnectionDouble::default();
+        let first = TraderId::from("FIRST-001");
+        let second = TraderId::from("SECOND-002");
+        add_general_on(&connection, &second, "positions:ledger", b"bad bytes")
+            .await
+            .unwrap();
+        add_general_on(&connection, &first, "positions:ledger", b"")
+            .await
+            .unwrap();
+        assert_eq!(
+            all_general_keys_on(&connection, "positions:")
+                .await
+                .unwrap(),
+            vec![
+                (first, "positions:ledger".to_string()),
+                (second, "positions:ledger".to_string())
+            ]
+        );
+        let invalid = ConnectionDouble {
+            invalid_owner: true,
+            ..connection
+        };
+        assert!(all_general_keys_on(&invalid, "").await.unwrap().is_empty());
+        let failing = ConnectionDouble {
+            fail: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            all_general_keys_on(&failing, "")
+                .await
+                .unwrap_err()
+                .to_string(),
+            "listing refused"
+        );
+    }
+
     use std::sync::Mutex;
 
     use super::*;
@@ -1764,6 +1850,30 @@ mod general_tests {
 
     #[async_trait::async_trait]
     impl GeneralConnection for ConnectionDouble {
+        async fn owner_keys(&self, statement: &str) -> anyhow::Result<Vec<(String, String)>> {
+            assert_eq!(statement, "SELECT trader_id,id FROM public.general");
+
+            if self.fail {
+                anyhow::bail!("listing refused");
+            }
+            Ok(self
+                .rows
+                .lock()
+                .unwrap()
+                .keys()
+                .map(|(owner, key)| {
+                    (
+                        if self.invalid_owner {
+                            "invalid".to_string()
+                        } else {
+                            owner.to_string()
+                        },
+                        key.clone(),
+                    )
+                })
+                .collect())
+        }
+
         async fn value(
             &self,
             statement: &str,

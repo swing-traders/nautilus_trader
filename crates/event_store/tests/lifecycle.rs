@@ -1230,6 +1230,39 @@ impl StubCacheDatabase {
 
 #[async_trait::async_trait]
 impl CacheDatabaseAdapter for StubCacheDatabase {
+    fn trader_id(&self) -> TraderId {
+        TraderId::from("TESTER-000")
+    }
+    fn keys_general_all(&self, prefix: &str) -> anyhow::Result<Vec<(TraderId, String)>> {
+        let mut keys = self
+            .general
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|(_, key)| key.starts_with(prefix))
+            .cloned()
+            .collect::<Vec<_>>();
+        keys.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()).then_with(|| a.1.cmp(&b.1)));
+        Ok(keys)
+    }
+    fn load_general_for(&self, trader_id: &TraderId, key: &str) -> anyhow::Result<Option<Bytes>> {
+        Ok(self
+            .general
+            .lock()
+            .unwrap()
+            .get(&(*trader_id, key.to_string()))
+            .cloned())
+    }
+    fn delete_general_for(&self, trader_id: &TraderId, key: &str) -> anyhow::Result<u64> {
+        Ok(u64::from(
+            self.general
+                .lock()
+                .unwrap()
+                .remove(&(*trader_id, key.to_string()))
+                .is_some(),
+        ))
+    }
+
     fn load_general(&self, key: &str) -> anyhow::Result<Option<Bytes>> {
         Ok(self
             .general

@@ -38,6 +38,46 @@ use crate::sql::{
 #[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 impl PostgresCacheDatabase {
+    #[getter]
+    #[pyo3(name = "trader_id")]
+    fn py_trader_id(&self) -> TraderId {
+        self.trader_id()
+    }
+
+    #[pyo3(name = "keys_general_all", signature = (prefix=""))]
+    fn py_keys_general_all(
+        &self,
+        py: Python<'_>,
+        prefix: &str,
+    ) -> PyResult<Vec<(TraderId, String)>> {
+        py.detach(|| self.keys_general_all(prefix).map_err(to_pyruntime_err))
+    }
+
+    #[pyo3(name = "load_general_for")]
+    fn py_load_general_for(
+        &self,
+        py: Python<'_>,
+        trader_id: TraderId,
+        key: &str,
+    ) -> PyResult<Option<Py<PyBytes>>> {
+        py.detach(|| self.load_general_for(&trader_id, key))
+            .map(|value| value.map(|value| PyBytes::new(py, &value).unbind()))
+            .map_err(to_pyruntime_err)
+    }
+
+    #[pyo3(name = "delete_general_for")]
+    fn py_delete_general_for(
+        &self,
+        py: Python<'_>,
+        trader_id: TraderId,
+        key: &str,
+    ) -> PyResult<u64> {
+        py.detach(|| {
+            self.delete_general_for(&trader_id, key)
+                .map_err(to_pyruntime_err)
+        })
+    }
+
     /// Connects to the Postgres cache database using the provided connection parameters.
     ///
     /// # Errors

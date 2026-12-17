@@ -6941,8 +6941,192 @@ fn test_snapshot_database_general_contract() {
         database.load().unwrap(),
         AHashMap::from([(String::new(), Bytes::new())])
     );
+    assert_eq!(
+        database.keys_general_all("").unwrap(),
+        vec![(database.trader_id(), String::new())]
+    );
+    assert_eq!(
+        database
+            .load_general_for(&database.trader_id(), "")
+            .unwrap(),
+        Some(Bytes::new())
+    );
+    assert_eq!(
+        database
+            .delete_general_for(&TraderId::from("OTHER-002"), "")
+            .unwrap(),
+        0
+    );
     assert_eq!(database.delete_general("").unwrap(), 1);
     assert_eq!(database.delete_general("").unwrap(), 0);
+}
+
+#[rstest]
+fn test_database_view_owner_pairs_storage_reads_and_acknowledged_eviction() {
+    let own = TraderId::from("TESTER-000");
+    let other = TraderId::from("OTHER-002");
+    let database = SnapshotBlobTestDatabase::default();
+    database
+        .general
+        .lock()
+        .unwrap()
+        .insert((other, "positions:ledger".to_string()), Bytes::new());
+    database
+        .add("positions:ledger".to_string(), Bytes::from_static(b"own"))
+        .unwrap();
+    let mut cache = Cache::new(None, Some(Box::new(database)));
+    cache.general.insert(
+        "positions:ledger".to_string(),
+        Bytes::from_static(b"memory"),
+    );
+    cache
+        .general
+        .insert("positions:queued".to_string(), Bytes::new());
+    {
+        let mut view = cache.database_view().unwrap();
+        assert_eq!(
+            view.keys("positions:").unwrap(),
+            vec![
+                (other, "positions:ledger".to_string()),
+                (own, "positions:ledger".to_string()),
+                (own, "positions:queued".to_string())
+            ]
+        );
+        assert_eq!(
+            view.load(&other, "positions:ledger").unwrap(),
+            Some(Bytes::new())
+        );
+        assert_eq!(view.load(&other, "missing").unwrap(), None);
+        assert_eq!(view.delete(&other, "positions:ledger").unwrap(), 1);
+    }
+    assert_eq!(
+        cache.get("positions:ledger").unwrap(),
+        Some(&Bytes::from_static(b"memory"))
+    );
+    assert_eq!(
+        cache
+            .database_view()
+            .unwrap()
+            .delete(&own, "positions:ledger")
+            .unwrap(),
+        1
+    );
+    assert_eq!(cache.get("positions:ledger").unwrap(), None);
+    assert_eq!(
+        cache
+            .database_view()
+            .unwrap()
+            .delete(&own, "positions:queued")
+            .unwrap(),
+        0
+    );
+    assert!(!cache.general.contains_key("positions:queued"));
+}
+
+#[rstest]
+fn test_database_view_errors_disposal_and_missing_database() {
+    let mut cache = Cache::default();
+    assert_eq!(
+        cache.database_view().unwrap_err().to_string(),
+        "cache has no database"
+    );
+    cache.set_database(Box::new(SnapshotBlobTestDatabase {
+        general_error: Some("refused"),
+        ..Default::default()
+    }));
+    cache.general.insert("document".to_string(), Bytes::new());
+    {
+        let mut view = cache.database_view().unwrap();
+        assert_eq!(view.keys("").unwrap_err().to_string(), "refused");
+        assert_eq!(
+            view.load(&TraderId::from("TESTER-000"), "document")
+                .unwrap_err()
+                .to_string(),
+            "refused"
+        );
+        assert_eq!(
+            view.delete(&TraderId::from("TESTER-000"), "document")
+                .unwrap_err()
+                .to_string(),
+            "refused"
+        );
+    }
+    assert!(cache.general.contains_key("document"));
+    cache.dispose();
+    assert_eq!(
+        cache.database_view().unwrap_err().to_string(),
+        "cache database is closed"
+    );
+}
+
+#[cfg(feature = "python")]
+#[rstest]
+#[case(false)]
+#[case(true)]
+fn test_python_database_view_retains_direct_and_shared_owners(#[case] shared: bool) {
+    use pyo3::{prelude::*, types::PyBytes};
+
+    use crate::python::cache_view::PyCacheDatabaseView;
+    Python::initialize();
+    Python::attach(|py| {
+        let cache = Cache::new(
+            None,
+            Some(Box::new(SnapshotBlobTestDatabase::with_general(
+                "document".to_string(),
+                Bytes::new(),
+            ))),
+        );
+        let owner = TraderId::from("TESTER-000");
+
+        if shared {
+            let cache = Rc::new(RefCell::new(cache));
+            let view =
+                Py::new(py, PyCacheDatabaseView::shared(py, cache.clone()).unwrap()).unwrap();
+            assert_eq!(
+                view.bind(py)
+                    .call_method0("keys")
+                    .unwrap()
+                    .extract::<Vec<(TraderId, String)>>()
+                    .unwrap(),
+                vec![(owner, "document".to_string())]
+            );
+            let borrowed = cache.borrow_mut();
+            assert!(view.bind(py).call_method0("keys").is_err());
+            drop(borrowed);
+            assert_eq!(
+                view.bind(py)
+                    .call_method1("load", (owner, "document"))
+                    .unwrap()
+                    .cast::<PyBytes>()
+                    .unwrap()
+                    .as_bytes(),
+                b""
+            );
+            cache.borrow_mut().dispose();
+            assert!(view.bind(py).call_method0("keys").is_err());
+        } else {
+            let cache = Py::new(py, cache).unwrap();
+            let view = Py::new(
+                py,
+                PyCacheDatabaseView::direct(py, cache.clone_ref(py)).unwrap(),
+            )
+            .unwrap();
+            let borrowed = cache.borrow_mut(py);
+            assert!(view.bind(py).call_method0("keys").is_err());
+            drop(borrowed);
+            assert_eq!(
+                view.bind(py)
+                    .call_method1("load", (owner, "document"))
+                    .unwrap()
+                    .cast::<PyBytes>()
+                    .unwrap()
+                    .as_bytes(),
+                b""
+            );
+            cache.borrow_mut(py).dispose();
+            assert!(view.bind(py).call_method0("keys").is_err());
+        }
+    });
 }
 
 #[derive(Default)]
@@ -7006,6 +7190,48 @@ impl SnapshotBlobTestDatabase {
 
 #[async_trait::async_trait]
 impl CacheDatabaseAdapter for SnapshotBlobTestDatabase {
+    fn trader_id(&self) -> TraderId {
+        TraderId::from("TESTER-000")
+    }
+    fn keys_general_all(&self, prefix: &str) -> anyhow::Result<Vec<(TraderId, String)>> {
+        if let Some(message) = self.general_error {
+            anyhow::bail!("{message}");
+        }
+        let mut keys = self
+            .general
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|(_, key)| key.starts_with(prefix))
+            .cloned()
+            .collect::<Vec<_>>();
+        keys.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()).then_with(|| a.1.cmp(&b.1)));
+        Ok(keys)
+    }
+    fn load_general_for(&self, trader_id: &TraderId, key: &str) -> anyhow::Result<Option<Bytes>> {
+        if let Some(message) = self.general_error {
+            anyhow::bail!("{message}");
+        }
+        Ok(self
+            .general
+            .lock()
+            .unwrap()
+            .get(&(*trader_id, key.to_string()))
+            .cloned())
+    }
+    fn delete_general_for(&self, trader_id: &TraderId, key: &str) -> anyhow::Result<u64> {
+        if let Some(message) = self.general_error {
+            anyhow::bail!("{message}");
+        }
+        Ok(u64::from(
+            self.general
+                .lock()
+                .unwrap()
+                .remove(&(*trader_id, key.to_string()))
+                .is_some(),
+        ))
+    }
+
     fn load_general(&self, key: &str) -> anyhow::Result<Option<Bytes>> {
         if let Some(message) = self.general_error {
             anyhow::bail!("{message}");

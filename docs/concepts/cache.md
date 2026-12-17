@@ -69,6 +69,67 @@ def on_bar(self, bar: Bar) -> None:
     open_orders = self.cache.orders_open(instrument_id=self.instrument_id)
 ```
 
+## Standalone stored documents
+
+Use the public factory to open a trader's document cache with Redis or PostgreSQL.
+Construction does not load or flush the store. Load explicitly and always dispose the cache.
+
+```python
+from nautilus_trader.cache.factory import create_cache
+from nautilus_trader.config import CacheConfig, DatabaseConfig
+from nautilus_trader.model.identifiers import TraderId
+
+cache = create_cache(
+    config=CacheConfig(database=DatabaseConfig(type="redis")),
+    trader_id=TraderId("desk-alpha-001"),
+)
+try:
+    cache.cache_general()
+    for key in cache.keys("positions:"):
+        document = cache.get(key)
+    removed = cache.delete("positions:ledger")
+finally:
+    cache.dispose()
+```
+
+`get` reads memory. `keys` returns the sorted union of memory and stored local keys.
+Prefixes are literal and case-sensitive. Delete waits for the backend acknowledgement
+before evicting memory, including a zero acknowledgement for stale memory.
+Backend failures raise and preserve the in-memory entry.
+
+For database administration, obtain `cache.database_view()`. Its `keys(prefix="")`
+returns `(TraderId, local_key)` pairs, and `load(trader_id, key)` and
+`delete(trader_id, key)` address storage directly. Reading does not hydrate memory.
+Deleting the originating trader's document evicts that cache's memory after acknowledgement;
+other cache instances retain their own memory. The view shares its cache's connection and
+becomes unusable after that cache is disposed.
+
+Redis database-wide access requires `use_trader_prefix=True` and
+`use_instance_id=False`. Listings keep Redis string values, the general-document
+representation, and drop other collections and unaddressable namespaces. A matching
+order-list key does not make discovery fail. Addressed reads and deletes construct
+the complete trader/document key without an ambiguity check. Local cache access
+retains its exact configured namespace.
+PostgreSQL identifies each general document by its owning trader and local key.
+
+Standalone construction refuses `flush_on_start=True`. Supply an explicit `UUID4`
+`instance_id` when `use_instance_id=True`; PostgreSQL refuses instance namespaces.
+The live kernel retains its existing Redis-only execution-engine wiring.
+
+### Upgrading PostgreSQL general storage
+
+Stop old writers before upgrading a legacy database. Prepare a JSON array assigning
+**every** existing general key to its actual trader, including NT-owned records:
+
+```json
+[{"key": "positions:ledger", "trader_id": "desk-alpha-001"}]
+```
+
+Run `nautilus database migrate-general --owners owners.json` with the database's
+connection flags. An empty legacy table requires an explicit empty array. Missing or
+unknown keys roll back the migration; connecting as a management trader never assigns
+legacy ownership. Verify the owners and bytes before restarting only new-build writers.
+
 ## Configuration
 
 Use the `CacheConfig` class to configure the `Cache` behavior and capacity.

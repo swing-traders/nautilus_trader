@@ -36,6 +36,7 @@ from nautilus_trader.model.identifiers cimport InstrumentId
 from nautilus_trader.model.identifiers cimport OrderListId
 from nautilus_trader.model.identifiers cimport PositionId
 from nautilus_trader.model.identifiers cimport StrategyId
+from nautilus_trader.model.identifiers cimport TraderId
 from nautilus_trader.model.identifiers cimport Venue
 from nautilus_trader.model.identifiers cimport VenueOrderId
 from nautilus_trader.model.instruments.base cimport Instrument
@@ -62,7 +63,8 @@ cdef class CacheDatabaseFacade:
     This class should not be used directly, but through a concrete subclass.
     """
 
-    def __init__(self, config: CacheConfig | None = None) -> None:
+    def __init__(self, config: CacheConfig | None = None, *, TraderId trader_id not None) -> None:
+        self.trader_id = trader_id
         self._log = Logger(name=type(self).__name__)
 
         self._log.info("READY")
@@ -94,6 +96,15 @@ cdef class CacheDatabaseFacade:
     cpdef int delete_general(self, str key) except -1:
         """Abstract method (implement in subclass)."""
         raise NotImplementedError("method `delete_general` must be implemented in the subclass")  # pragma: no cover
+
+    cpdef list keys_general_all(self, str prefix=""):
+        raise NotImplementedError("method keys_general_all must be implemented in the subclass")
+
+    cpdef object load_general_for(self, TraderId trader_id, str key):
+        raise NotImplementedError("method load_general_for must be implemented in the subclass")
+
+    cpdef int delete_general_for(self, TraderId trader_id, str key) except -1:
+        raise NotImplementedError("method delete_general_for must be implemented in the subclass")
 
     cpdef dict load(self):
         """Abstract method (implement in subclass)."""

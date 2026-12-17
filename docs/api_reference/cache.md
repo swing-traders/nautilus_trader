@@ -1,6 +1,16 @@
 # Cache
 
 ```{eval-rst}
+.. automodule:: nautilus_trader.cache.factory
+   :members:
+```
+
+```{eval-rst}
+.. automodule:: nautilus_trader.cache.view
+   :members:
+```
+
+```{eval-rst}
 .. automodule:: nautilus_trader.cache
 ```
 

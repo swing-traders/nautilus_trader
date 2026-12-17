@@ -49,6 +49,19 @@ class RedisBridgeDouble:
         self.values.pop(key, None)
         return deleted
 
+    def keys_general_all(self, prefix=""):
+        from nautilus_trader.core import nautilus_pyo3
+
+        return [(nautilus_pyo3.TraderId("OTHER-002"), key) for key in self.keys_general(prefix)]
+
+    def load_general_for(self, trader_id, key):
+        assert str(trader_id) == "OTHER-002"
+        return self.read_general(key)
+
+    def delete_general_for(self, trader_id, key):
+        assert str(trader_id) == "OTHER-002"
+        return self.delete_general(key)
+
     def close(self):
         self.closed += 1
 
@@ -104,3 +117,11 @@ def test_redis_reload_and_listing_failures_keep_memory(redis_facade):
         cache.keys()
 
     assert cache.get("positions:ledger") == b"value"
+
+
+def test_redis_addressed_facade_converts_native_owners(redis_facade):
+    database, _ = redis_facade
+    other = TraderId("OTHER-002")
+    assert database.keys_general_all("positions:") == [(other, "positions:ledger")]
+    assert database.load_general_for(other, "") == b""
+    assert database.delete_general_for(other, "positions:ledger") == 1

@@ -262,7 +262,7 @@ pub enum DatabaseOperation {
     ReplaceList,
     Delete,
     DeleteGeneral {
-        key: String,
+        full_key: String,
         reply: SyncSender<anyhow::Result<u64>>,
     },
     Flush(SyncSender<()>),
@@ -316,6 +316,7 @@ pub struct RedisCacheDatabase {
     pub trader_key: String,
     pub encoding: SerializationEncoding,
     pub bulk_read_batch_size: Option<usize>,
+    host_profile: bool,
     tx: tokio::sync::mpsc::UnboundedSender<DatabaseCommand>,
     handle: Option<tokio::task::JoinHandle<()>>,
     writer: Arc<WriterState>,
@@ -328,6 +329,95 @@ impl Debug for RedisCacheDatabase {
             .field("encoding", &self.encoding)
             .finish_non_exhaustive()
     }
+}
+
+fn parse_general_address(physical_key: &str) -> Option<(TraderId, String)> {
+    let body = physical_key.strip_prefix("trader-")?;
+    if body
+        .as_bytes()
+        .windows(b":general:".len())
+        .filter(|window| *window == b":general:")
+        .count()
+        != 1
+    {
+        return None;
+    }
+    let (owner, key) = body.split_once(":general:")?;
+    let trader_id = TraderId::new_checked(owner).ok()?;
+    let suffix = owner.rsplit(':').next()?;
+    let uuid_shaped = suffix.len() == 36
+        && suffix.bytes().enumerate().all(|(i, c)| {
+            if [8, 13, 18, 23].contains(&i) {
+                c == b'-'
+            } else {
+                c.is_ascii_hexdigit()
+            }
+        });
+
+    if uuid_shaped {
+        return None;
+    }
+    Some((trader_id, key.to_string()))
+}
+
+fn addressed_general_key(trader_id: TraderId, key: &str) -> String {
+    format!("trader-{trader_id}:general:{key}")
+}
+
+async fn is_general_document_on(
+    con: &mut (impl redis::aio::ConnectionLike + Send),
+    physical_key: &str,
+) -> anyhow::Result<bool> {
+    let stored_type: String = redis::cmd("TYPE")
+        .arg(physical_key)
+        .query_async(con)
+        .await?;
+    Ok(stored_type == "string")
+}
+
+async fn general_document_keys_on(
+    con: &mut (impl redis::aio::ConnectionLike + Send),
+    namespace: &str,
+    prefix: &str,
+) -> anyhow::Result<Vec<String>> {
+    let candidates = general_keys_on(con, namespace, prefix).await?;
+    let mut keys = Vec::new();
+
+    for key in candidates {
+        if is_general_document_on(con, &format!("{namespace}{key}")).await? {
+            keys.push(key);
+        }
+    }
+    Ok(keys)
+}
+
+async fn all_general_keys_on(
+    con: &mut (impl redis::aio::ConnectionLike + Send),
+    prefix: &str,
+) -> anyhow::Result<Vec<(TraderId, String)>> {
+    let physical_keys = DatabaseQueries::scan_keys(con, "trader-*:general:*".to_string()).await?;
+    let mut keys = Vec::new();
+
+    for physical in physical_keys {
+        if let Some((owner, key)) = parse_general_address(&physical)
+            && key.starts_with(prefix)
+            && is_general_document_on(con, &physical).await?
+        {
+            keys.push((owner, key));
+        }
+    }
+    keys.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()).then_with(|| a.1.cmp(&b.1)));
+    keys.dedup();
+    Ok(keys)
+}
+
+async fn addressed_general_value_on(
+    con: &mut (impl redis::aio::ConnectionLike + Send),
+    trader_id: &TraderId,
+    key: &str,
+) -> anyhow::Result<Option<Bytes>> {
+    let physical_key = addressed_general_key(*trader_id, key);
+    general_value_on(con, &physical_key).await
 }
 
 fn escape_general_namespace(namespace: &str) -> String {
@@ -396,6 +486,63 @@ fn general_delete_pipeline(full_key: &str) -> Pipeline {
 }
 
 impl RedisCacheDatabase {
+    fn require_host_profile(host_profile: bool) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            host_profile,
+            "Redis database-wide view requires use_trader_prefix=True and use_instance_id=False"
+        );
+        Ok(())
+    }
+
+    /// Lists stored trader/key pairs in the supported stable namespace.
+    ///
+    /// # Errors
+    ///
+    /// Returns namespace, scan or channel errors.
+    pub fn keys_general_all(&self, prefix: &str) -> anyhow::Result<Vec<(TraderId, String)>> {
+        Self::require_host_profile(self.host_profile)?;
+        let mut con = self.con.clone();
+        let prefix = prefix.to_string();
+        let (tx, rx) = mpsc::sync_channel(1);
+
+        get_runtime().spawn(async move {
+            let _ = tx.send(all_general_keys_on(&mut con, &prefix).await);
+        });
+        blocking_recv(&rx)?
+    }
+
+    /// Reads an addressed general document without hydrating memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns namespace, read or channel errors.
+    pub fn load_general_for(
+        &self,
+        trader_id: &TraderId,
+        key: &str,
+    ) -> anyhow::Result<Option<Bytes>> {
+        Self::require_host_profile(self.host_profile)?;
+        let trader_id = *trader_id;
+        let key = key.to_string();
+        let mut con = self.con.clone();
+        let (tx, rx) = mpsc::sync_channel(1);
+
+        get_runtime().spawn(async move {
+            let _ = tx.send(addressed_general_value_on(&mut con, &trader_id, &key).await);
+        });
+        blocking_recv(&rx)?
+    }
+
+    /// Deletes an addressed general document through this connection's writer.
+    ///
+    /// # Errors
+    ///
+    /// Returns namespace or acknowledged delivery errors.
+    pub fn delete_general_for(&self, trader_id: &TraderId, key: &str) -> anyhow::Result<u64> {
+        Self::require_host_profile(self.host_profile)?;
+        self.delete_general_full(addressed_general_key(*trader_id, key))
+    }
+
     /// Reads a local general document without confusing empty bytes with absence.
     ///
     /// # Errors
@@ -425,7 +572,7 @@ impl RedisCacheDatabase {
         let (tx, rx) = mpsc::sync_channel(1);
 
         get_runtime().spawn(async move {
-            let result = general_keys_on(&mut con, &namespace, &prefix).await;
+            let result = general_document_keys_on(&mut con, &namespace, &prefix).await;
             let _ = tx.send(result);
         });
         blocking_recv(&rx).map_err(|e| anyhow::anyhow!("keys_general channel closed: {e}"))?
@@ -452,6 +599,7 @@ impl RedisCacheDatabase {
         let trader_key = get_trader_key(trader_id, instance_id, &config);
         let trader_key_clone = trader_key.clone();
         let encoding = config.encoding;
+        let host_profile = config.use_trader_prefix && !config.use_instance_id;
         let bulk_read_batch_size = config.bulk_read_batch_size;
         let (writer, count_requests) = WriterState::new();
         let writer_state = writer.clone();
@@ -477,6 +625,7 @@ impl RedisCacheDatabase {
             trader_key,
             encoding,
             bulk_read_batch_size,
+            host_profile,
             tx,
             handle: Some(handle),
             writer,
@@ -589,13 +738,14 @@ impl RedisCacheDatabase {
     ///
     /// Returns an error if delivery fails terminally or either command channel is closed.
     pub fn delete_general(&self, key: &str) -> anyhow::Result<u64> {
+        self.delete_general_full(format!("{}:general:{key}", self.trader_key))
+    }
+
+    fn delete_general_full(&self, full_key: String) -> anyhow::Result<u64> {
         let (reply, reply_rx) = mpsc::sync_channel(1);
         self.tx
             .send(DatabaseCommand {
-                op_type: DatabaseOperation::DeleteGeneral {
-                    key: key.to_string(),
-                    reply,
-                },
+                op_type: DatabaseOperation::DeleteGeneral { full_key, reply },
                 key: None,
                 payload: None,
             })
@@ -1554,11 +1704,10 @@ impl Held {
     /// write drops the earlier write to its target it supersedes.
     fn push_command(&mut self, cmd: DatabaseCommand, coalesce: bool) {
         let op_type = match cmd.op_type {
-            DatabaseOperation::DeleteGeneral { key, reply } => {
-                let key = full_redis_key(
-                    &self.trader_key,
-                    &format!("{GENERAL}{REDIS_DELIMITER}{key}"),
-                );
+            DatabaseOperation::DeleteGeneral {
+                full_key: key,
+                reply,
+            } => {
                 self.push(Op::DeleteGeneral { key, reply }, coalesce);
                 return;
             }
@@ -2138,6 +2287,19 @@ impl CacheDatabaseFactory for RedisCacheConfig {
 
 #[async_trait::async_trait]
 impl CacheDatabaseAdapter for RedisCacheDatabaseAdapter {
+    fn trader_id(&self) -> TraderId {
+        self.database.trader_id
+    }
+    fn keys_general_all(&self, prefix: &str) -> anyhow::Result<Vec<(TraderId, String)>> {
+        self.database.keys_general_all(prefix)
+    }
+    fn load_general_for(&self, trader_id: &TraderId, key: &str) -> anyhow::Result<Option<Bytes>> {
+        self.database.load_general_for(trader_id, key)
+    }
+    fn delete_general_for(&self, trader_id: &TraderId, key: &str) -> anyhow::Result<u64> {
+        self.database.delete_general_for(trader_id, key)
+    }
+
     fn close(&mut self) -> anyhow::Result<()> {
         self.database.close();
         Ok(())
@@ -2798,7 +2960,221 @@ impl CacheDatabaseAdapter for RedisCacheDatabaseAdapter {
 
 #[cfg(test)]
 mod general_tests {
+    #[rstest]
+    #[case(true, false, true)]
+    #[case(false, false, false)]
+    #[case(true, true, false)]
+    #[case(false, true, false)]
+    fn test_host_profile_refuses_unsupported_configuration(
+        #[case] prefix: bool,
+        #[case] instance: bool,
+        #[case] accepted: bool,
+    ) {
+        assert_eq!(
+            RedisCacheDatabase::require_host_profile(prefix && !instance).is_ok(),
+            accepted
+        );
+    }
+
+    use rstest::rstest;
+
     use super::*;
+
+    #[tokio::test]
+    async fn test_host_scan_sorts_deduplicates_and_filters_local_keys() {
+        let mut con = ConnectionDouble {
+            replies: VecDeque::from([
+                Ok(scan_reply(
+                    0,
+                    &[
+                        "trader-Z-002:general:a*",
+                        "trader-desk:alpha-001:general:a*",
+                        "trader-Z-002:general:a*",
+                        "trader-Z-002:general:ab",
+                    ],
+                )),
+                Ok(redis::Value::SimpleString("string".to_string())),
+                Ok(redis::Value::SimpleString("string".to_string())),
+                Ok(redis::Value::SimpleString("string".to_string())),
+            ]),
+            ..Default::default()
+        };
+        assert_eq!(
+            all_general_keys_on(&mut con, "a*").await.unwrap(),
+            vec![
+                (TraderId::from("Z-002"), "a*".to_string()),
+                (TraderId::from("desk:alpha-001"), "a*".to_string())
+            ]
+        );
+        assert_eq!(
+            con.commands[0],
+            redis::cmd("SCAN")
+                .arg(0)
+                .arg("MATCH")
+                .arg("trader-*:general:*")
+                .arg("COUNT")
+                .arg(5000)
+                .get_packed_command()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_host_listing_drops_order_collision_and_keeps_genuine_documents() {
+        let collision = "trader-A-001:orders:general:positions:ledger";
+        let first = "trader-A-001:general:positions:ledger";
+        let second = "trader-desk:alpha-001:general:positions:ledger";
+        let mut con = ConnectionDouble {
+            replies: VecDeque::from([
+                Ok(scan_reply(0, &[collision, first, second])),
+                Ok(redis::Value::SimpleString("list".to_string())),
+                Ok(redis::Value::SimpleString("string".to_string())),
+                Ok(redis::Value::SimpleString("string".to_string())),
+            ]),
+            ..Default::default()
+        };
+        assert_eq!(
+            all_general_keys_on(&mut con, "positions:").await.unwrap(),
+            vec![
+                (TraderId::from("A-001"), "positions:ledger".to_string()),
+                (
+                    TraderId::from("desk:alpha-001"),
+                    "positions:ledger".to_string()
+                )
+            ]
+        );
+        assert_eq!(
+            con.commands[1],
+            redis::cmd("TYPE").arg(collision).get_packed_command()
+        );
+        assert_eq!(con.commands.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn test_addressed_read_and_delete_use_whole_key_without_ambiguity_check() {
+        let owner = TraderId::from("A-001:orders");
+        let physical = "trader-A-001:orders:general:positions:ledger";
+        let mut con = ConnectionDouble {
+            replies: VecDeque::from([
+                Ok(redis::Value::BulkString(Vec::new())),
+                Ok(redis::Value::Int(1)),
+            ]),
+            ..Default::default()
+        };
+        assert_eq!(
+            addressed_general_value_on(&mut con, &owner, "positions:ledger")
+                .await
+                .unwrap(),
+            Some(Bytes::new())
+        );
+        let full_key = addressed_general_key(owner, "positions:ledger");
+        assert_eq!(full_key, physical);
+        assert_eq!(
+            general_delete_pipeline(&full_key)
+                .query_async::<(u64,)>(&mut con)
+                .await
+                .unwrap(),
+            (1,)
+        );
+        assert_eq!(
+            con.commands,
+            vec![
+                redis::cmd("GET").arg(physical).get_packed_command(),
+                redis::cmd("DEL").arg(physical).get_packed_command()
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_scoped_listing_filters_non_documents_and_disappeared_keys() {
+        let namespace = "trader-A-001:orders:general:";
+        let mut con = ConnectionDouble {
+            replies: VecDeque::from([
+                Ok(scan_reply(
+                    0,
+                    &[
+                        "trader-A-001:orders:general:a",
+                        "trader-A-001:orders:general:b",
+                        "trader-A-001:orders:general:c",
+                    ],
+                )),
+                Ok(redis::Value::SimpleString("string".to_string())),
+                Ok(redis::Value::SimpleString("list".to_string())),
+                Ok(redis::Value::SimpleString("none".to_string())),
+            ]),
+            ..Default::default()
+        };
+        assert_eq!(
+            general_document_keys_on(&mut con, namespace, "")
+                .await
+                .unwrap(),
+            vec!["a"]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_host_reads_preserve_empty_and_absence_and_exact_address() {
+        let mut con = ConnectionDouble {
+            replies: VecDeque::from([
+                Ok(redis::Value::BulkString(Vec::new())),
+                Ok(redis::Value::Nil),
+            ]),
+            ..Default::default()
+        };
+        let owner = TraderId::from("desk:alpha-001");
+        assert_eq!(
+            addressed_general_value_on(&mut con, &owner, "positions:ledger")
+                .await
+                .unwrap(),
+            Some(Bytes::new())
+        );
+        assert_eq!(
+            addressed_general_value_on(&mut con, &owner, "")
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            con.commands[0],
+            redis::cmd("GET")
+                .arg("trader-desk:alpha-001:general:positions:ledger")
+                .get_packed_command()
+        );
+
+        for physical in [
+            "trader-A-001:general:a:general:b",
+            "trader-A-001:general:general:b",
+            "trader-A-001:12345678-1234-4234-8234-123456789abc:general:k",
+            "trader-invalid:general:k",
+        ] {
+            assert!(parse_general_address(physical).is_none());
+        }
+    }
+
+    #[rstest]
+    #[case(false)]
+    #[case(true)]
+    fn test_addressed_delete_keeps_full_key_in_writer_dependencies(#[case] compact: bool) {
+        let target = addressed_general_key(TraderId::from("OTHER-002"), "positions:ledger");
+        let mut held = Held::new("trader-MANAGEMENT-000".to_string());
+        let (reply, _rx) = mpsc::sync_channel(1);
+        held.push_command(
+            DatabaseCommand {
+                op_type: DatabaseOperation::DeleteGeneral {
+                    full_key: target.clone(),
+                    reply,
+                },
+                key: None,
+                payload: None,
+            },
+            compact,
+        );
+
+        if compact {
+            held.compact();
+        }
+        assert!(matches!(held.ops.get(&0),Some(Op::DeleteGeneral {key,..}) if key==&target));
+        assert_eq!(held.reads(held.ops.get(&0).unwrap()), vec![target]);
+    }
 
     #[derive(Default)]
     struct ConnectionDouble {
@@ -3025,7 +3401,7 @@ mod tests {
         held.push_command(
             DatabaseCommand {
                 op_type: DatabaseOperation::DeleteGeneral {
-                    key: "positions:ledger".to_string(),
+                    full_key: "trader-desk:alpha-001:general:positions:ledger".to_string(),
                     reply,
                 },
                 key: None,
@@ -3192,7 +3568,7 @@ mod serial_tests {
         let (reply, deleted) = mpsc::sync_channel(1);
         tx.send(DatabaseCommand {
             op_type: DatabaseOperation::DeleteGeneral {
-                key: "positions:ledger".to_string(),
+                full_key: key.clone(),
                 reply,
             },
             key: None,
@@ -3247,7 +3623,7 @@ mod serial_tests {
             .tx
             .send(DatabaseCommand {
                 op_type: DatabaseOperation::DeleteGeneral {
-                    key: "positions:ledger".to_string(),
+                    full_key: key.clone(),
                     reply,
                 },
                 key: None,
@@ -3281,7 +3657,7 @@ mod serial_tests {
             .tx
             .send(DatabaseCommand {
                 op_type: DatabaseOperation::DeleteGeneral {
-                    key: "positions:ledger".to_string(),
+                    full_key: key.clone(),
                     reply,
                 },
                 key: None,

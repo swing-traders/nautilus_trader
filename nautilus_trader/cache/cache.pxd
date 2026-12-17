@@ -59,6 +59,7 @@ from nautilus_trader.trading.strategy cimport Strategy
 cdef class Cache(CacheFacade):
     cdef Logger _log
     cdef CacheDatabaseFacade _database
+    cdef bint _disposed
 
     cdef dict _general
     cdef dict _currencies

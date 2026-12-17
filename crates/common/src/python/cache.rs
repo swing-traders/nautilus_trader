@@ -48,7 +48,7 @@ use rust_decimal::prelude::ToPrimitive;
 use crate::{
     cache::{Cache, CacheConfig},
     enums::SerializationEncoding,
-    python::config_error_to_pyvalue_err,
+    python::{cache_view::PyCacheDatabaseView, config_error_to_pyvalue_err},
 };
 
 /// Wrapper providing shared access to [`Cache`] from Python.
@@ -92,6 +92,11 @@ impl PyCache {
     #[pyo3(name = "reset")]
     fn py_reset(&mut self) {
         self.0.borrow_mut().reset();
+    }
+
+    #[pyo3(name = "database_view")]
+    fn py_database_view(&self, py: Python<'_>) -> PyResult<PyCacheDatabaseView> {
+        PyCacheDatabaseView::shared(py, self.0.clone())
     }
 
     #[pyo3(name = "dispose")]
@@ -2746,6 +2751,16 @@ impl Cache {
     #[pyo3(name = "add")]
     fn py_add_general(&mut self, key: &str, value: Vec<u8>) -> PyResult<()> {
         self.add(key, Bytes::from(value)).map_err(to_pyvalue_err)
+    }
+
+    /// Returns a borrowed database-wide view of general documents.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the cache has no database or has been disposed.
+    #[pyo3(name = "database_view")]
+    fn py_database_view(slf: Py<Self>, py: Python<'_>) -> PyResult<PyCacheDatabaseView> {
+        PyCacheDatabaseView::direct(py, slf)
     }
 
     #[pyo3(name = "delete")]

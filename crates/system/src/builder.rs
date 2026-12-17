@@ -905,6 +905,22 @@ mod tests {
             database.load().unwrap(),
             AHashMap::from([(String::new(), Bytes::new())])
         );
+        assert_eq!(
+            database.keys_general_all("").unwrap(),
+            vec![(database.trader_id(), String::new())]
+        );
+        assert_eq!(
+            database
+                .load_general_for(&database.trader_id(), "")
+                .unwrap(),
+            Some(Bytes::new())
+        );
+        assert_eq!(
+            database
+                .delete_general_for(&TraderId::from("OTHER-002"), "")
+                .unwrap(),
+            0
+        );
         assert_eq!(database.delete_general("").unwrap(), 1);
         assert_eq!(database.delete_general("").unwrap(), 0);
     }
@@ -914,6 +930,43 @@ mod tests {
 
     #[async_trait::async_trait]
     impl CacheDatabaseAdapter for NoopAdapter {
+        fn trader_id(&self) -> TraderId {
+            TraderId::from("TESTER-000")
+        }
+        fn keys_general_all(&self, prefix: &str) -> anyhow::Result<Vec<(TraderId, String)>> {
+            let mut keys = self
+                .0
+                .lock()
+                .unwrap()
+                .keys()
+                .filter(|(_, key)| key.starts_with(prefix))
+                .cloned()
+                .collect::<Vec<_>>();
+            keys.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()).then_with(|| a.1.cmp(&b.1)));
+            Ok(keys)
+        }
+        fn load_general_for(
+            &self,
+            trader_id: &TraderId,
+            key: &str,
+        ) -> anyhow::Result<Option<Bytes>> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .get(&(*trader_id, key.to_string()))
+                .cloned())
+        }
+        fn delete_general_for(&self, trader_id: &TraderId, key: &str) -> anyhow::Result<u64> {
+            Ok(u64::from(
+                self.0
+                    .lock()
+                    .unwrap()
+                    .remove(&(*trader_id, key.to_string()))
+                    .is_some(),
+            ))
+        }
+
         fn load_general(&self, key: &str) -> anyhow::Result<Option<Bytes>> {
             Ok(self
                 .0

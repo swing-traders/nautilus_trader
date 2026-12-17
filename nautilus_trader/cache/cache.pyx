@@ -108,6 +108,7 @@ cdef class Cache(CacheFacade):
         Condition.type(config, CacheConfig, "config")
 
         self._database = database
+        self._disposed = False
         self._log = Logger(name=type(self).__name__)
 
         # Configuration
@@ -1330,6 +1331,7 @@ cdef class Cache(CacheFacade):
         Dispose of the cache which will close any underlying database adapter.
 
         """
+        self._disposed = True
         self.reset()
 
         if self._database is not None:
@@ -1712,6 +1714,11 @@ cdef class Cache(CacheFacade):
         # Update database
         if self._database is not None:
             self._database.add(key, value)
+
+    cpdef object database_view(self):
+        """Return a database-wide view borrowing this cache."""
+        from nautilus_trader.cache.view import CacheDatabaseView
+        return CacheDatabaseView(self)
 
     cpdef int delete(self, str key) except -1:
         """Delete a general document, keeping memory intact on backend failure."""

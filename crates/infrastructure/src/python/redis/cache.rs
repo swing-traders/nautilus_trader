@@ -42,6 +42,61 @@ use crate::redis::{
 #[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 impl RedisCacheDatabase {
+    #[getter]
+    #[pyo3(name = "trader_id")]
+    fn py_trader_id(&self) -> TraderId {
+        self.trader_id
+    }
+
+    /// Lists stored trader/key pairs in the supported stable namespace.
+    ///
+    /// # Errors
+    ///
+    /// Returns namespace, scan or channel errors.
+    #[pyo3(name = "keys_general_all", signature = (prefix=""))]
+    fn py_keys_general_all(
+        &self,
+        py: Python<'_>,
+        prefix: &str,
+    ) -> PyResult<Vec<(TraderId, String)>> {
+        py.detach(|| self.keys_general_all(prefix).map_err(to_pyruntime_err))
+    }
+
+    /// Reads an addressed general document without hydrating memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns namespace, read or channel errors.
+    #[pyo3(name = "load_general_for")]
+    fn py_load_general_for(
+        &self,
+        py: Python<'_>,
+        trader_id: TraderId,
+        key: &str,
+    ) -> PyResult<Option<Py<PyBytes>>> {
+        py.detach(|| self.load_general_for(&trader_id, key))
+            .map(|value| value.map(|value| PyBytes::new(py, &value).unbind()))
+            .map_err(to_pyruntime_err)
+    }
+
+    /// Deletes an addressed general document through this connection's writer.
+    ///
+    /// # Errors
+    ///
+    /// Returns namespace or acknowledged delivery errors.
+    #[pyo3(name = "delete_general_for")]
+    fn py_delete_general_for(
+        &self,
+        py: Python<'_>,
+        trader_id: TraderId,
+        key: &str,
+    ) -> PyResult<u64> {
+        py.detach(|| {
+            self.delete_general_for(&trader_id, key)
+                .map_err(to_pyruntime_err)
+        })
+    }
+
     /// Creates a new `RedisCacheDatabase` instance for the given `trader_id`, `instance_id`, and `config`.
     ///
     /// # Errors

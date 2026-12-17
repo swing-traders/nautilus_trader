@@ -31,7 +31,7 @@ import msgspec
 
 from nautilus_trader.cache.base import CacheFacade
 from nautilus_trader.cache.cache import Cache
-from nautilus_trader.cache.database import CacheDatabaseAdapter
+from nautilus_trader.cache.factory import _create_cache_database
 from nautilus_trader.common import Environment
 from nautilus_trader.common.actor import Actor
 from nautilus_trader.common.component import Clock
@@ -315,16 +315,10 @@ class NautilusKernel:
         if not config.cache or not config.cache.database:
             cache_db = None
         elif config.cache.database.type == "redis":
-            encoding = config.cache.encoding.lower()
-            cache_db = CacheDatabaseAdapter(
+            cache_db = _create_cache_database(
+                config=config.cache,
                 trader_id=self._trader_id,
                 instance_id=self._instance_id,
-                serializer=MsgSpecSerializer(
-                    encoding=msgspec.msgpack if encoding == "msgpack" else msgspec.json,
-                    timestamps_as_str=True,  # Hardcoded for now
-                    timestamps_as_iso8601=config.cache.timestamps_as_iso8601,
-                ),
-                config=config.cache,
             )
         else:
             raise ValueError(

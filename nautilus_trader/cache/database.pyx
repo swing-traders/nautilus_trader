@@ -139,7 +139,7 @@ cdef class CacheDatabaseAdapter(CacheDatabaseFacade):
         if config is None:
             config = CacheConfig()
         Condition.type(config, CacheConfig, "config")
-        super().__init__(config)
+        super().__init__(config, trader_id=trader_id)
 
         # Validate configuration
         if config.buffer_interval_ms and config.buffer_interval_ms > 1000:
@@ -244,6 +244,20 @@ cdef class CacheDatabaseAdapter(CacheDatabaseFacade):
         """
         Condition.not_none(key, "key")
         return self._backing.delete_general(key)
+
+    cpdef list keys_general_all(self, str prefix=""):
+        Condition.not_none(prefix, "prefix")
+        return [(TraderId(str(owner)), key) for owner, key in self._backing.keys_general_all(prefix)]
+
+    cpdef object load_general_for(self, TraderId trader_id, str key):
+        Condition.not_none(trader_id, "trader_id")
+        Condition.not_none(key, "key")
+        return self._backing.load_general_for(nautilus_pyo3.TraderId.from_str(str(trader_id)), key)
+
+    cpdef int delete_general_for(self, TraderId trader_id, str key) except -1:
+        Condition.not_none(trader_id, "trader_id")
+        Condition.not_none(key, "key")
+        return self._backing.delete_general_for(nautilus_pyo3.TraderId.from_str(str(trader_id)), key)
 
     cpdef list keys_general(self, str prefix=""):
         Condition.not_none(prefix, "prefix")

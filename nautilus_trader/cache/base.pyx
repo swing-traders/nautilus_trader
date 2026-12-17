@@ -64,6 +64,10 @@ cdef class CacheFacade:
         """Delete a general document after backend acknowledgement."""
         raise NotImplementedError("method `delete` must be implemented in the subclass")
 
+    cpdef object database_view(self):
+        """Return a database-wide general-document view."""
+        raise NotImplementedError("method database_view must be implemented in the subclass")
+
     cpdef list keys(self, str prefix=""):
         """List general keys matching a literal prefix."""
         raise NotImplementedError("method `keys` must be implemented in the subclass")

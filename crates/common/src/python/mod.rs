@@ -26,6 +26,7 @@
 
 pub mod actor;
 pub mod cache;
+pub mod cache_view;
 pub mod clock;
 pub mod custom;
 pub mod enums;
@@ -73,6 +74,7 @@ pub fn common(_: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<crate::cache::CacheConfig>()?;
     m.add_class::<crate::python::actor::PyDataActor>()?;
     m.add_class::<crate::python::cache::PyCache>()?;
+    m.add_class::<crate::python::cache_view::PyCacheDatabaseView>()?;
     m.add_class::<crate::python::fifo::PyFifoCache>()?;
     m.add_class::<crate::python::clock::PyClock>()?;
     m.add_class::<crate::python::order_factory::PyOrderFactory>()?;

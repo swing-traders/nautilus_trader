@@ -66,7 +66,7 @@ class CachePostgresAdapter(CacheDatabaseFacade):
     ) -> None:
         if config is None:
             config = CacheConfig()
-        super().__init__(config)
+        super().__init__(config, trader_id=trader_id)
         if config.use_instance_id:
             raise ValueError("PostgreSQL general documents do not support use_instance_id")
         database_config = (
@@ -107,6 +107,19 @@ class CachePostgresAdapter(CacheDatabaseFacade):
     def load(self):
         data = self._backing.load()
         return {key: bytes(value) for key, value in data.items()}
+
+    def keys_general_all(self, prefix: str = "") -> list[tuple[TraderId, str]]:
+        return [
+            (TraderId(str(owner)), key) for owner, key in self._backing.keys_general_all(prefix)
+        ]
+
+    def load_general_for(self, trader_id: TraderId, key: str) -> bytes | None:
+        return self._backing.load_general_for(nautilus_pyo3.TraderId.from_str(str(trader_id)), key)
+
+    def delete_general_for(self, trader_id: TraderId, key: str) -> int:
+        return self._backing.delete_general_for(
+            nautilus_pyo3.TraderId.from_str(str(trader_id)), key
+        )
 
     def load_general(self, key: str) -> bytes | None:
         return self._backing.load_general(key)

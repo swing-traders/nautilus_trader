@@ -2101,6 +2101,11 @@ mod tests {
         cache_mutation("add", CacheMutationRecoveryClass::SnapshotOwned, &[]),
         cache_mutation("delete", CacheMutationRecoveryClass::SnapshotOwned, &[]),
         cache_mutation(
+            "database_view",
+            CacheMutationRecoveryClass::SnapshotOwned,
+            &[],
+        ),
+        cache_mutation(
             "add_order_book",
             CacheMutationRecoveryClass::ForensicOnly,
             &[PAYLOAD_TYPE_BOOK_RESPONSE],

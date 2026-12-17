@@ -387,3 +387,8 @@ class TestCachePyo3StrategyQueries:
 
     def test_strategy_id_for_position_empty_returns_none(self, cache):
         assert cache.strategy_id_for_position(PositionId("P-001")) is None
+
+
+def test_native_cache_database_view_requires_database():
+    with pytest.raises(ValueError, match="cache has no database"):
+        Cache().database_view()

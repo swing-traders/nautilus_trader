@@ -25,6 +25,7 @@ from nautilus_trader.model.identifiers import ClientOrderId
 from nautilus_trader.model.identifiers import InstrumentId
 from nautilus_trader.model.identifiers import PositionId
 from nautilus_trader.model.identifiers import StrategyId
+from nautilus_trader.model.identifiers import TraderId
 from nautilus_trader.model.instruments import Instrument
 from nautilus_trader.model.instruments import SyntheticInstrument
 from nautilus_trader.model.objects import Currency
@@ -39,10 +40,14 @@ class MockCacheDatabase(CacheDatabaseFacade):
     Provides a mock cache database for testing.
     """
 
-    def __init__(self) -> None:
-        super().__init__()
-
-        self.general: dict[str, bytes] = {}
+    def __init__(
+        self,
+        trader_id: TraderId = TraderId("TESTER-000"),
+        general_by_trader: dict[TraderId, dict[str, bytes]] | None = None,
+    ) -> None:
+        super().__init__(trader_id=trader_id)
+        self._general_by_trader = {} if general_by_trader is None else general_by_trader
+        self.general = self._general_by_trader.setdefault(trader_id, {})
         self.currencies: dict[str, Currency] = {}
         self.instruments: dict[InstrumentId, Instrument] = {}
         self.synthetics: dict[InstrumentId, SyntheticInstrument] = {}
@@ -54,6 +59,38 @@ class MockCacheDatabase(CacheDatabaseFacade):
         self.last_heartbeat: int = 0
         self._index_order_position: dict[ClientOrderId, PositionId] = {}
         self._index_order_client: dict[ClientOrderId, ClientId] = {}
+
+    def keys_general_all(self, prefix: str = "") -> list[tuple[TraderId, str]]:
+        if not isinstance(prefix, str):
+            raise TypeError("general prefix must be a string")
+        return sorted(
+            [
+                (owner, key)
+                for owner, values in self._general_by_trader.items()
+                for key in values
+                if key.startswith(prefix)
+            ],
+            key=lambda address: (str(address[0]), address[1]),
+        )
+
+    def load_general_for(self, trader_id: TraderId, key: str) -> bytes | None:
+        if not isinstance(trader_id, TraderId):
+            raise TypeError("trader_id must be a TraderId")
+
+        if not isinstance(key, str):
+            raise TypeError("general key must be a string")
+        return self._general_by_trader.get(trader_id, {}).get(key)
+
+    def delete_general_for(self, trader_id: TraderId, key: str) -> int:
+        if not isinstance(trader_id, TraderId):
+            raise TypeError("trader_id must be a TraderId")
+
+        if not isinstance(key, str):
+            raise TypeError("general key must be a string")
+        values = self._general_by_trader.get(trader_id, {})
+        deleted = int(key in values)
+        values.pop(key, None)
+        return deleted
 
     def close(self) -> None:
         pass

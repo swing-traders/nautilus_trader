@@ -38,6 +38,7 @@ from nautilus_trader.model.identifiers cimport InstrumentId
 from nautilus_trader.model.identifiers cimport OrderListId
 from nautilus_trader.model.identifiers cimport PositionId
 from nautilus_trader.model.identifiers cimport StrategyId
+from nautilus_trader.model.identifiers cimport TraderId
 from nautilus_trader.model.identifiers cimport Venue
 from nautilus_trader.model.identifiers cimport VenueOrderId
 from nautilus_trader.model.instruments.base cimport Instrument
@@ -54,6 +55,7 @@ from nautilus_trader.trading.strategy cimport Strategy
 
 cdef class CacheDatabaseFacade:
     cdef Logger _log
+    cdef readonly TraderId trader_id
 
     cpdef void close(self)
     cpdef void flush(self)
@@ -62,6 +64,9 @@ cdef class CacheDatabaseFacade:
     cpdef object load_general(self, str key)
     cpdef int delete_general(self, str key) except -1
     cpdef list keys_general(self, str prefix=*)
+    cpdef list keys_general_all(self, str prefix=*)
+    cpdef object load_general_for(self, TraderId trader_id, str key)
+    cpdef int delete_general_for(self, TraderId trader_id, str key) except -1
     cpdef dict load_all(self)
     cpdef dict load(self)
     cpdef dict load_currencies(self)

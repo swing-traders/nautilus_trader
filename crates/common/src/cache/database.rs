@@ -75,6 +75,30 @@ pub trait CacheDatabaseFactory: Debug + Send + Sync {
 
 #[async_trait::async_trait]
 pub trait CacheDatabaseAdapter {
+    /// Returns the declared owner of local general documents.
+    fn trader_id(&self) -> TraderId;
+
+    /// Lists sorted unique owner/key pairs matching a literal local prefix.
+    ///
+    /// # Errors
+    ///
+    /// Returns backend listing or namespace errors.
+    fn keys_general_all(&self, prefix: &str) -> anyhow::Result<Vec<(TraderId, String)>>;
+
+    /// Reads one addressed general document without hydrating a cache.
+    ///
+    /// # Errors
+    ///
+    /// Returns backend read or namespace errors.
+    fn load_general_for(&self, trader_id: &TraderId, key: &str) -> anyhow::Result<Option<Bytes>>;
+
+    /// Deletes one addressed document after earlier queued writes.
+    ///
+    /// # Errors
+    ///
+    /// Returns backend delivery or namespace errors.
+    fn delete_general_for(&self, trader_id: &TraderId, key: &str) -> anyhow::Result<u64>;
+
     /// Closes the cache database connection.
     ///
     /// # Errors
