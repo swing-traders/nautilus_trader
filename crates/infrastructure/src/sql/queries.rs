@@ -22,7 +22,7 @@ use nautilus_model::{
         AccountState, OrderEvent, OrderEventAny, OrderFilled, OrderInitialized, OrderSnapshot,
         position::snapshot::PositionSnapshot,
     },
-    identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, PositionId},
+    identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, PositionId, TraderId},
     instruments::{Instrument, InstrumentAny},
     orders::OrderAny,
     position::Position,
@@ -49,6 +49,208 @@ use crate::sql::models::{
 #[derive(Debug)]
 pub struct DatabaseQueries;
 
+#[async_trait::async_trait]
+trait GeneralConnection {
+    async fn upsert(
+        &self,
+        statement: &str,
+        trader_id: &TraderId,
+        key: &str,
+        value: &[u8],
+    ) -> anyhow::Result<()>;
+    async fn documents(
+        &self,
+        statement: &str,
+        trader_id: &TraderId,
+    ) -> anyhow::Result<Vec<GeneralRow>>;
+}
+
+#[async_trait::async_trait]
+impl GeneralConnection for PgPool {
+    async fn upsert(
+        &self,
+        statement: &str,
+        trader_id: &TraderId,
+        key: &str,
+        value: &[u8],
+    ) -> anyhow::Result<()> {
+        sqlx::query(sqlx::AssertSqlSafe(statement))
+            .bind(trader_id.as_str())
+            .bind(key)
+            .bind(value)
+            .execute(self)
+            .await?;
+        Ok(())
+    }
+
+    async fn documents(
+        &self,
+        statement: &str,
+        trader_id: &TraderId,
+    ) -> anyhow::Result<Vec<GeneralRow>> {
+        Ok(
+            sqlx::query_as::<_, GeneralRow>(sqlx::AssertSqlSafe(statement))
+                .bind(trader_id.as_str())
+                .fetch_all(self)
+                .await?,
+        )
+    }
+}
+
+async fn add_general_on(
+    connection: &impl GeneralConnection,
+    trader_id: &TraderId,
+    key: &str,
+    value: &[u8],
+) -> anyhow::Result<()> {
+    connection.upsert(
+        "INSERT INTO public.general(trader_id,id,value) VALUES($1,$2,$3) ON CONFLICT(trader_id,id) DO UPDATE SET value=EXCLUDED.value",
+        trader_id, key, value,
+    ).await
+}
+
+async fn load_general_on(
+    connection: &impl GeneralConnection,
+    trader_id: &TraderId,
+) -> anyhow::Result<AHashMap<String, Vec<u8>>> {
+    let rows = connection
+        .documents(
+            "SELECT trader_id,id,value FROM public.general WHERE trader_id=$1",
+            trader_id,
+        )
+        .await?;
+    let mut documents = AHashMap::new();
+
+    for row in rows {
+        TraderId::new_checked(&row.trader_id)?;
+        documents.insert(row.id, row.value);
+    }
+    Ok(documents)
+}
+
+#[cfg(test)]
+mod general_tests {
+    use std::sync::Mutex;
+
+    use super::*;
+
+    #[derive(Default)]
+    struct ConnectionDouble {
+        rows: Mutex<AHashMap<(TraderId, String), Vec<u8>>>,
+        fail: bool,
+        invalid_owner: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl GeneralConnection for ConnectionDouble {
+        async fn upsert(
+            &self,
+            statement: &str,
+            trader_id: &TraderId,
+            key: &str,
+            value: &[u8],
+        ) -> anyhow::Result<()> {
+            assert_eq!(
+                statement,
+                "INSERT INTO public.general(trader_id,id,value) VALUES($1,$2,$3) ON CONFLICT(trader_id,id) DO UPDATE SET value=EXCLUDED.value"
+            );
+
+            if self.fail {
+                anyhow::bail!("write refused");
+            }
+            self.rows
+                .lock()
+                .unwrap()
+                .insert((*trader_id, key.to_string()), value.to_vec());
+            Ok(())
+        }
+
+        async fn documents(
+            &self,
+            statement: &str,
+            trader_id: &TraderId,
+        ) -> anyhow::Result<Vec<GeneralRow>> {
+            assert_eq!(
+                statement,
+                "SELECT trader_id,id,value FROM public.general WHERE trader_id=$1"
+            );
+
+            if self.fail {
+                anyhow::bail!("read refused");
+            }
+            Ok(self
+                .rows
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|((owner, _), _)| owner == trader_id)
+                .map(|((owner, key), value)| GeneralRow {
+                    trader_id: if self.invalid_owner {
+                        "invalid".to_string()
+                    } else {
+                        owner.to_string()
+                    },
+                    id: key.clone(),
+                    value: value.clone(),
+                })
+                .collect())
+        }
+    }
+
+    #[tokio::test]
+    async fn scoped_general_queries_bind_owner_and_upsert_only_that_owner() {
+        let connection = ConnectionDouble::default();
+        let first = TraderId::from("FIRST-001");
+        let second = TraderId::from("SECOND-002");
+        add_general_on(&connection, &first, "", b"first")
+            .await
+            .unwrap();
+        add_general_on(&connection, &second, "", b"second")
+            .await
+            .unwrap();
+        add_general_on(&connection, &first, "", b"").await.unwrap();
+        assert_eq!(
+            load_general_on(&connection, &first).await.unwrap(),
+            AHashMap::from([(String::new(), Vec::new())])
+        );
+        assert_eq!(
+            load_general_on(&connection, &second).await.unwrap(),
+            AHashMap::from([(String::new(), b"second".to_vec())])
+        );
+    }
+
+    #[tokio::test]
+    async fn general_query_failures_and_invalid_owners_are_raised() {
+        let owner = TraderId::from("TESTER-000");
+        let connection = ConnectionDouble {
+            fail: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            add_general_on(&connection, &owner, "key", b"value")
+                .await
+                .unwrap_err()
+                .to_string(),
+            "write refused"
+        );
+        assert_eq!(
+            load_general_on(&connection, &owner)
+                .await
+                .unwrap_err()
+                .to_string(),
+            "read refused"
+        );
+        let connection = ConnectionDouble {
+            invalid_owner: true,
+            ..Default::default()
+        };
+        add_general_on(&connection, &owner, "key", b"value")
+            .await
+            .unwrap();
+        assert!(load_general_on(&connection, &owner).await.is_err());
+    }
+}
+
 impl DatabaseQueries {
     /// Truncates all tables in the cache database via the provided Postgres `pool`.
     ///
@@ -68,14 +270,13 @@ impl DatabaseQueries {
     /// # Errors
     ///
     /// Returns an error if the INSERT operation fails.
-    pub async fn add(pool: &PgPool, key: String, value: Vec<u8>) -> anyhow::Result<()> {
-        sqlx::query("INSERT INTO general (id, value) VALUES ($1, $2)")
-            .bind(key)
-            .bind(value)
-            .execute(pool)
-            .await
-            .map(|_| ())
-            .map_err(|e| anyhow::anyhow!("Failed to insert into general table: {e}"))
+    pub async fn add(
+        pool: &PgPool,
+        trader_id: &TraderId,
+        key: String,
+        value: Vec<u8>,
+    ) -> anyhow::Result<()> {
+        add_general_on(pool, trader_id, &key, &value).await
     }
 
     /// Loads all entries from the `general` table via the provided `pool`.
@@ -83,18 +284,11 @@ impl DatabaseQueries {
     /// # Errors
     ///
     /// Returns an error if the SELECT operation fails.
-    pub async fn load(pool: &PgPool) -> anyhow::Result<AHashMap<String, Vec<u8>>> {
-        sqlx::query_as::<_, GeneralRow>("SELECT * FROM general")
-            .fetch_all(pool)
-            .await
-            .map(|rows| {
-                let mut cache: AHashMap<String, Vec<u8>> = AHashMap::new();
-                for row in rows {
-                    cache.insert(row.id, row.value);
-                }
-                cache
-            })
-            .map_err(|e| anyhow::anyhow!("Failed to load general table: {e}"))
+    pub async fn load(
+        pool: &PgPool,
+        trader_id: &TraderId,
+    ) -> anyhow::Result<AHashMap<String, Vec<u8>>> {
+        load_general_on(pool, trader_id).await
     }
 
     /// Inserts or ignores a `Currency` row via the provided `pool`.

@@ -14,6 +14,7 @@
 // -------------------------------------------------------------------------------------------------
 
 use derive_builder::Builder;
+use nautilus_model::identifiers::TraderId;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sqlx::{
@@ -274,6 +275,7 @@ pub async fn init_postgres(
     .execute(&mut *connection)
     .await?;
     execute_schema_as_role(&mut connection, &database, &schema_dir).await?;
+    super::cache::check_schema_migrated(pg).await?;
 
     // Grant connect
     match sqlx::query(AssertSqlSafe(format!(
@@ -574,6 +576,138 @@ fn split_sql_statements(sql: &str) -> Vec<String> {
     statements
 }
 
+async fn check_legacy_general(connection: &mut PgConnection) -> anyhow::Result<()> {
+    let columns: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT column_name::text,data_type::text,is_nullable::text
+         FROM information_schema.columns
+         WHERE table_schema='public' AND table_name='general'
+         ORDER BY ordinal_position",
+    )
+    .fetch_all(&mut *connection)
+    .await?;
+    let key: Vec<String> = sqlx::query_scalar(
+        "SELECT a.attname::text FROM pg_constraint c
+         JOIN pg_attribute a ON a.attrelid=c.conrelid AND a.attnum=ANY(c.conkey)
+         WHERE c.conrelid=to_regclass('public.general')
+           AND c.contype='p' AND c.conname='general_pkey'
+         ORDER BY array_position(c.conkey,a.attnum)",
+    )
+    .fetch_all(connection)
+    .await?;
+    validate_legacy_general_shape(&columns, &key)
+}
+
+fn validate_legacy_general_shape(
+    columns: &[(String, String, String)],
+    key: &[String],
+) -> anyhow::Result<()> {
+    if columns.is_empty() {
+        anyhow::bail!("general table is missing: run `nautilus database init`");
+    }
+    let legacy = [
+        ("id".to_string(), "text".to_string(), "NO".to_string()),
+        ("value".to_string(), "bytea".to_string(), "NO".to_string()),
+    ];
+
+    if columns.iter().any(|(name, _, _)| name == "trader_id") {
+        let mut owned = legacy.to_vec();
+        owned.push((
+            "trader_id".to_string(),
+            "text".to_string(),
+            "NO".to_string(),
+        ));
+        if columns.len() == owned.len()
+            && owned.iter().all(|column| columns.contains(column))
+            && key == ["trader_id", "id"]
+        {
+            anyhow::bail!("general table is already migrated");
+        }
+        anyhow::bail!("general table has a partial ownership schema");
+    }
+
+    if columns != legacy || key != ["id"] {
+        anyhow::bail!("general table does not have the st.45 legacy schema");
+    }
+    Ok(())
+}
+
+/// Assigns every legacy general document an explicit owner in one transaction.
+///
+/// # Errors
+///
+/// Rejects non-legacy schemas and incomplete or extra manifest entries.
+pub async fn migrate_general_owners(
+    connection: &mut PgConnection,
+    owners: &[(String, TraderId)],
+) -> anyhow::Result<()> {
+    migrate_general_owners_on(connection, owners).await
+}
+
+#[async_trait::async_trait]
+trait GeneralMigrationConnection {
+    async fn check_legacy(&mut self) -> anyhow::Result<()>;
+    async fn execute_migration(
+        &mut self,
+        statement: &str,
+        manifest: Option<&str>,
+    ) -> anyhow::Result<()>;
+}
+
+#[async_trait::async_trait]
+impl GeneralMigrationConnection for PgConnection {
+    async fn check_legacy(&mut self) -> anyhow::Result<()> {
+        check_legacy_general(self).await
+    }
+
+    async fn execute_migration(
+        &mut self,
+        statement: &str,
+        manifest: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let mut query = sqlx::query(AssertSqlSafe(statement));
+        if let Some(manifest) = manifest {
+            query = query.bind(manifest);
+        }
+        query.execute(self).await?;
+        Ok(())
+    }
+}
+
+async fn migrate_general_owners_on(
+    connection: &mut impl GeneralMigrationConnection,
+    owners: &[(String, TraderId)],
+) -> anyhow::Result<()> {
+    connection.check_legacy().await?;
+    let manifest = owners
+        .iter()
+        .map(|(key, trader_id)| serde_json::json!({"key": key, "trader_id": trader_id.as_str()}))
+        .collect::<Vec<_>>();
+    let manifest = serde_json::to_string(&manifest)?;
+    let statements = split_sql_statements(include_str!(
+        "../../../../schema/sql/migrations/20261217_general_owners.sql"
+    ));
+    connection.execute_migration("BEGIN;", None).await?;
+    let result = async {
+        for statement in statements.iter().skip(1) {
+            let parameter = statement
+                .starts_with("INSERT INTO general_owner_map")
+                .then_some(manifest.as_str());
+            connection.execute_migration(statement, parameter).await?;
+            if statement.starts_with("LOCK TABLE") {
+                connection.check_legacy().await?;
+            }
+        }
+        anyhow::Ok(())
+    }
+    .await;
+
+    if let Err(e) = result {
+        connection.execute_migration("ROLLBACK;", None).await?;
+        return Err(e);
+    }
+    Ok(())
+}
+
 /// Drops the Postgres database with the given name using the provided connection pool.
 ///
 /// # Errors
@@ -658,6 +792,174 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[rstest]
+    fn general_migration_requires_exact_legacy_shape_and_identifies_migrated_tables() {
+        let mut columns = vec![
+            ("id".to_string(), "text".to_string(), "NO".to_string()),
+            ("value".to_string(), "bytea".to_string(), "NO".to_string()),
+        ];
+        assert!(validate_legacy_general_shape(&columns, &["id".to_string()]).is_ok());
+        assert!(
+            validate_legacy_general_shape(&[], &[])
+                .unwrap_err()
+                .to_string()
+                .contains("database init")
+        );
+        assert!(validate_legacy_general_shape(&columns, &[]).is_err());
+        columns.push((
+            "trader_id".to_string(),
+            "text".to_string(),
+            "NO".to_string(),
+        ));
+        assert_eq!(
+            validate_legacy_general_shape(&columns, &["trader_id".to_string(), "id".to_string()])
+                .unwrap_err()
+                .to_string(),
+            "general table is already migrated",
+        );
+        assert_eq!(
+            validate_legacy_general_shape(&columns, &["id".to_string()])
+                .unwrap_err()
+                .to_string(),
+            "general table has a partial ownership schema",
+        );
+    }
+
+    #[derive(Default)]
+    struct MigrationConnectionDouble {
+        statements: Vec<(String, Option<String>)>,
+        checks: Vec<usize>,
+        fail_prefix: Option<&'static str>,
+        fail_check: Option<usize>,
+    }
+
+    #[async_trait::async_trait]
+    impl GeneralMigrationConnection for MigrationConnectionDouble {
+        async fn check_legacy(&mut self) -> anyhow::Result<()> {
+            self.checks.push(self.statements.len());
+            if self.fail_check == Some(self.checks.len()) {
+                anyhow::bail!("legacy schema required");
+            }
+            Ok(())
+        }
+
+        async fn execute_migration(
+            &mut self,
+            statement: &str,
+            manifest: Option<&str>,
+        ) -> anyhow::Result<()> {
+            self.statements
+                .push((statement.to_string(), manifest.map(str::to_string)));
+
+            if self
+                .fail_prefix
+                .is_some_and(|prefix| statement.starts_with(prefix))
+            {
+                anyhow::bail!("query refused");
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn general_owner_migration_binds_manifest_and_locks_before_rechecking() {
+        let mut connection = MigrationConnectionDouble::default();
+        let owners = vec![(
+            "value'; DROP TABLE general; --".to_string(),
+            TraderId::from("TESTER-000"),
+        )];
+        migrate_general_owners_on(&mut connection, &owners)
+            .await
+            .unwrap();
+        assert_eq!(connection.checks, vec![0, 2]);
+        assert_eq!(connection.statements[0], ("BEGIN;".to_string(), None));
+        assert_eq!(
+            connection.statements[1],
+            (
+                "LOCK TABLE public.general IN ACCESS EXCLUSIVE MODE;".to_string(),
+                None
+            )
+        );
+        assert_eq!(
+            connection.statements.last().unwrap(),
+            &("COMMIT;".to_string(), None)
+        );
+        let bound = connection
+            .statements
+            .iter()
+            .filter_map(|(_, value)| value.as_ref())
+            .collect::<Vec<_>>();
+        assert_eq!(bound.len(), 1);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(bound[0]).unwrap(),
+            serde_json::json!([{"key": owners[0].0, "trader_id": "TESTER-000"}])
+        );
+        assert!(
+            connection
+                .statements
+                .iter()
+                .all(|(sql, _)| !sql.contains(&owners[0].0))
+        );
+        assert_eq!(
+            connection
+                .statements
+                .iter()
+                .filter(|(sql, _)| sql.starts_with("DO $$"))
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn general_owner_migration_rolls_back_query_failure() {
+        let mut connection = MigrationConnectionDouble {
+            fail_prefix: Some("ALTER TABLE"),
+            ..Default::default()
+        };
+        let error = migrate_general_owners_on(&mut connection, &[])
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "query refused");
+        assert_eq!(
+            connection.statements.last().unwrap(),
+            &("ROLLBACK;".to_string(), None)
+        );
+        assert!(
+            !connection
+                .statements
+                .iter()
+                .any(|(sql, _)| sql == "COMMIT;")
+        );
+    }
+
+    #[tokio::test]
+    async fn general_owner_migration_refuses_bad_or_concurrently_changed_schema() {
+        for fail_check in [1, 2] {
+            let mut connection = MigrationConnectionDouble {
+                fail_check: Some(fail_check),
+                ..Default::default()
+            };
+            assert_eq!(
+                migrate_general_owners_on(&mut connection, &[])
+                    .await
+                    .unwrap_err()
+                    .to_string(),
+                "legacy schema required"
+            );
+
+            if fail_check == 1 {
+                assert!(connection.statements.is_empty());
+            } else {
+                assert_eq!(connection.checks, vec![0, 2]);
+                assert_eq!(
+                    connection.statements.last().unwrap(),
+                    &("ROLLBACK;".to_string(), None)
+                );
+                assert_eq!(connection.statements.len(), 3);
+            }
+        }
+    }
 
     #[rstest]
     fn test_postgres_connect_options_toml_round_trip() {

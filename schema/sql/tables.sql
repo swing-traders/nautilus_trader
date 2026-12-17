@@ -1,6 +1,8 @@
-CREATE TABLE IF NOT EXISTS "general" (
-    id TEXT PRIMARY KEY NOT NULL,
-    value bytea not null
+CREATE TABLE IF NOT EXISTS public.general (
+    trader_id TEXT NOT NULL,
+    id TEXT NOT NULL,
+    value BYTEA NOT NULL,
+    CONSTRAINT general_pkey PRIMARY KEY (trader_id, id)
 );
 
 CREATE TABLE IF NOT EXISTS "trader" (

@@ -14,8 +14,11 @@
 // -------------------------------------------------------------------------------------------------
 
 use nautilus_infrastructure::sql::pg::{
-    connect_pg, drop_postgres, get_postgres_connect_options, init_postgres,
+    connect_pg, drop_postgres, get_postgres_connect_options, init_postgres, migrate_general_owners,
 };
+use nautilus_model::identifiers::TraderId;
+use serde::Deserialize;
+use sqlx::{Connection, postgres::PgConnection};
 
 use crate::opt::{DatabaseCommand, DatabaseOpt};
 
@@ -35,6 +38,18 @@ pub(crate) async fn run_database_command(opt: DatabaseOpt) -> anyhow::Result<()>
     let command = opt.command.clone();
 
     match command {
+        DatabaseCommand::MigrateGeneral(config) => {
+            let owners = parse_general_owners(&std::fs::read(&config.owners)?)?;
+            let options = get_postgres_connect_options(
+                config.host,
+                config.port,
+                config.username,
+                config.password,
+                config.database,
+            );
+            let mut connection = PgConnection::connect_with(&options.into()).await?;
+            migrate_general_owners(&mut connection, &owners).await?;
+        }
         DatabaseCommand::Init(config) => {
             let pg_connect_options = get_postgres_connect_options(
                 config.host,
@@ -79,4 +94,46 @@ pub(crate) async fn run_database_command(opt: DatabaseOpt) -> anyhow::Result<()>
         }
     }
     Ok(())
+}
+
+fn parse_general_owners(data: &[u8]) -> anyhow::Result<Vec<(String, TraderId)>> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Owner {
+        key: String,
+        trader_id: String,
+    }
+    let entries: Vec<Owner> = serde_json::from_slice(data)?;
+    let mut keys = std::collections::HashSet::new();
+    let mut owners = Vec::with_capacity(entries.len());
+    for entry in entries {
+        if !keys.insert(entry.key.clone()) {
+            anyhow::bail!("duplicate general owner key: {:?}", entry.key);
+        }
+        owners.push((entry.key, TraderId::new_checked(entry.trader_id)?));
+    }
+    Ok(owners)
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+
+    #[rstest]
+    fn general_manifest_requires_unique_keys_and_checked_owners() {
+        assert!(parse_general_owners(br#"[]"#).unwrap().is_empty());
+        let owners = parse_general_owners(br#"[{"key":"","trader_id":"TESTER-000"}]"#).unwrap();
+        assert_eq!(owners, vec![(String::new(), TraderId::from("TESTER-000"))]);
+
+        for invalid in [
+            br#"[{"key":"a","trader_id":"invalid"}]"#.as_slice(),
+            br#"[{"key":"a","trader_id":"TESTER-000","extra":1}]"#.as_slice(),
+            br#"[{"key":"a","trader_id":"TESTER-000"},{"key":"a","trader_id":"OTHER-001"}]"#
+                .as_slice(),
+        ] {
+            assert!(parse_general_owners(invalid).is_err());
+        }
+    }
 }

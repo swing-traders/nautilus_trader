@@ -19,7 +19,7 @@ use nautilus_core::python::to_pyruntime_err;
 use nautilus_model::{
     data::{Bar, CustomData, DataType, QuoteTick, TradeTick},
     events::{OrderSnapshot, PositionSnapshot},
-    identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, PositionId},
+    identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, PositionId, TraderId},
     python::{
         account::{account_any_to_pyobject, pyobject_to_account_any},
         events::order::pyobject_to_order_event,
@@ -30,7 +30,10 @@ use nautilus_model::{
 };
 use pyo3::{IntoPyObjectExt, prelude::*};
 
-use crate::sql::{cache::PostgresCacheDatabase, queries::DatabaseQueries};
+use crate::sql::{
+    cache::{PostgresCacheConfig, PostgresCacheDatabase},
+    queries::DatabaseQueries,
+};
 
 #[pymethods]
 impl PostgresCacheDatabase {
@@ -41,16 +44,10 @@ impl PostgresCacheDatabase {
     /// Returns an error if establishing the database connection fails.
     #[staticmethod]
     #[pyo3(name = "connect")]
-    #[pyo3(signature = (host=None, port=None, username=None, password=None, database=None))]
-    fn py_connect(
-        host: Option<String>,
-        port: Option<u16>,
-        username: Option<String>,
-        password: Option<String>,
-        database: Option<String>,
-    ) -> PyResult<Self> {
-        let result = get_runtime()
-            .block_on(async { Self::connect(host, port, username, password, database).await });
+    fn py_connect(py: Python<'_>, trader_id: TraderId, config_json: &[u8]) -> PyResult<Self> {
+        let config: PostgresCacheConfig =
+            serde_json::from_slice(config_json).map_err(to_pyruntime_err)?;
+        let result = py.detach(|| get_runtime().block_on(Self::connect(trader_id, config)));
         result.map_err(to_pyruntime_err)
     }
 
@@ -65,10 +62,13 @@ impl PostgresCacheDatabase {
     }
 
     #[pyo3(name = "load")]
-    fn py_load(&self) -> PyResult<std::collections::HashMap<String, Vec<u8>>> {
-        get_runtime()
-            .block_on(async { DatabaseQueries::load(&self.pool).await })
-            .map(|m| m.into_iter().collect())
+    fn py_load(&self, py: Python<'_>) -> PyResult<std::collections::HashMap<String, Vec<u8>>> {
+        py.detach(|| self.load())
+            .map(|m| {
+                m.into_iter()
+                    .map(|(key, value)| (key, value.to_vec()))
+                    .collect()
+            })
             .map_err(to_pyruntime_err)
     }
 

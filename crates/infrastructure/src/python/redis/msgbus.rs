@@ -150,6 +150,11 @@ fn parse_backing_config(value: &mut Value) -> PyResult<RedisMessageBusConfig> {
         }
     }
 
+    if let Some(name) = database.remove("database")
+        && !name.is_null()
+    {
+        return Err(to_pyvalue_err("Redis database names are not supported"));
+    }
     serde_json::from_value(Value::Object(database)).map_err(to_pyvalue_err)
 }
 
@@ -159,6 +164,27 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[rstest]
+    fn test_database_name_accepts_only_null() {
+        assert!(
+            parse_backing_config(&mut json!({"database":{"type":"redis","database":null}})).is_ok()
+        );
+        assert!(
+            parse_backing_config(&mut json!({"database":{"type":"redis","database":"other"}}))
+                .is_err()
+        );
+    }
+
+    #[rstest]
+    fn test_default_message_bus_config_accepts_serialized_database_name() {
+        let default = serde_json::to_value(MessageBusConfig::default()).unwrap();
+        let mut input = default.clone();
+        input["database"] = json!({"type": "redis", "database": null});
+        let (config, database) = parse_config(&serde_json::to_vec(&input).unwrap()).unwrap();
+        assert_eq!(serde_json::to_value(config).unwrap(), default);
+        assert_eq!(database, RedisMessageBusConfig::default());
+    }
 
     #[rstest]
     fn test_parse_config_splits_legacy_database_config() {

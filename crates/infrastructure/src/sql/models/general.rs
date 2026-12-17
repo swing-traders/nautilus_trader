@@ -18,6 +18,7 @@ use sqlx::{Error, FromRow, Row, postgres::PgRow};
 
 #[derive(Debug, sqlx::FromRow)]
 pub struct GeneralRow {
+    pub trader_id: String,
     pub id: String,
     pub value: Vec<u8>,
 }

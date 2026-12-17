@@ -1,0 +1,101 @@
+# -------------------------------------------------------------------------------------------------
+#  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+#  https://nautechsystems.io
+#
+#  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
+#  You may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at https://www.gnu.org/licenses/lgpl-3.0.en.html
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+# -------------------------------------------------------------------------------------------------
+
+import json
+
+import pytest
+
+from nautilus_trader.cache import adapter
+from nautilus_trader.cache.config import CacheConfig
+from nautilus_trader.common.config import DatabaseConfig
+from nautilus_trader.model.identifiers import TraderId
+
+
+class PostgresBridgeDouble:
+    def __init__(self):
+        self.connected = []
+        self.closed = 0
+        self.values = {}
+
+    def connect(self, trader_id, config_json):
+        self.connected.append((str(trader_id), json.loads(config_json)))
+        return self
+
+    def close(self):
+        self.closed += 1
+
+    def add(self, key, value):
+        self.values[key] = value
+
+    def load(self):
+        return self.values.copy()
+
+
+def test_postgres_adapter_forwards_owner_and_complete_connection_config(monkeypatch):
+    backing = PostgresBridgeDouble()
+    monkeypatch.setattr(adapter, "PostgresCacheDatabase", backing)
+    config = CacheConfig(
+        database=DatabaseConfig(
+            type="postgres",
+            host="test-host",
+            port=6543,
+            username="test-user",
+            password="test-password",
+            database="test-database",
+            ssl=True,
+            connection_timeout=3,
+            response_timeout=4,
+            number_of_retries=5,
+            exponent_base=6,
+            max_delay=7,
+            factor=8,
+        ),
+    )
+    database = adapter.CachePostgresAdapter(TraderId("TESTER-000"), config)
+    assert backing.connected == [
+        (
+            "TESTER-000",
+            {
+                "host": "test-host",
+                "port": 6543,
+                "username": "test-user",
+                "password": "test-password",
+                "database": "test-database",
+                "ssl": True,
+                "connection_timeout": 3,
+                "response_timeout": 4,
+                "number_of_retries": 5,
+                "exponent_base": 6,
+                "max_delay": 7,
+                "factor": 8,
+            },
+        ),
+    ]
+    database.add("", b"")
+    assert database.load() == {"": b""}
+    database.close()
+    database.dispose()
+    assert backing.closed == 2
+
+
+def test_postgres_adapter_refuses_instance_namespace_before_connect(monkeypatch):
+    backing = PostgresBridgeDouble()
+    monkeypatch.setattr(adapter, "PostgresCacheDatabase", backing)
+    with pytest.raises(ValueError, match="use_instance_id"):
+        adapter.CachePostgresAdapter(
+            TraderId("TESTER-000"),
+            CacheConfig(use_instance_id=True),
+        )
+    assert backing.connected == []

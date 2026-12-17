@@ -79,7 +79,7 @@ class TestCachePostgresAdapter:
         os.environ["POSTGRES_PASSWORD"] = "pass"
         os.environ["POSTGRES_DATABASE"] = "nautilus"
         try:
-            self.database: CachePostgresAdapter = CachePostgresAdapter()
+            self.database: CachePostgresAdapter = CachePostgresAdapter(TestIdStubs.trader_id())
             # reset database
             self.database.flush()
         except BaseException as e:

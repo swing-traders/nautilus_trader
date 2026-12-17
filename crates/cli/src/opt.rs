@@ -70,6 +70,30 @@ pub enum DatabaseCommand {
     Init(DatabaseConfig),
     /// Drops roles, privileges and deletes all data from the database.
     Drop(DatabaseConfig),
+    /// Assigns explicit owners to legacy general documents.
+    MigrateGeneral(GeneralMigrationConfig),
+}
+
+#[derive(Parser, Debug, Clone)]
+pub struct GeneralMigrationConfig {
+    /// Hostname or IP address of the database server.
+    #[arg(long)]
+    pub(crate) host: Option<String>,
+    /// Port number of the database server.
+    #[arg(long)]
+    pub(crate) port: Option<u16>,
+    /// Username for connecting to the database.
+    #[arg(long)]
+    pub(crate) username: Option<String>,
+    /// Name of the database.
+    #[arg(long)]
+    pub(crate) database: Option<String>,
+    /// Password for connecting to the database.
+    #[arg(long)]
+    pub(crate) password: Option<String>,
+    /// JSON key-to-trader ownership manifest.
+    #[arg(long)]
+    pub(crate) owners: std::path::PathBuf,
 }
 
 #[cfg(feature = "defi")]

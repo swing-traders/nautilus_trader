@@ -354,7 +354,7 @@ class DatabaseConfig(NautilusConfig, frozen=True):
 
     Parameters
     ----------
-    type : str, {'redis'}, default 'redis'
+    type : str, {'redis', 'postgres'}, default 'redis'
         The database type.
     host : str, optional
         The database host address. If `None` then should use the typical default.
@@ -365,6 +365,8 @@ class DatabaseConfig(NautilusConfig, frozen=True):
     password : str, optional
         The account password for the database connection.
         If a value is provided then it will be redacted in the string repr for this object.
+    database : str, optional
+        The PostgreSQL database name. Redis does not support a database name.
     ssl : bool, default False
         If socket should use an SSL (TLS encryption) enabled connection.
     connection_timeout : int, default 20
@@ -376,7 +378,7 @@ class DatabaseConfig(NautilusConfig, frozen=True):
     exponent_base : int, default 2
         The base value for exponential backoff.
     max_delay : int, default 1000
-        The maximum retry delay in seconds.
+        The maximum retry delay in seconds for Redis, or milliseconds for PostgreSQL.
     factor : int, default 2
         The multiplier applied to each retry delay step.
 
@@ -391,6 +393,7 @@ class DatabaseConfig(NautilusConfig, frozen=True):
     port: int | None = None
     username: str | None = None
     password: str | None = None
+    database: str | None = None
     ssl: bool = False
     connection_timeout: int = 20
     response_timeout: int = 20

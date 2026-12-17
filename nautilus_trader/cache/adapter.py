@@ -13,6 +13,8 @@
 #  limitations under the License.
 # -------------------------------------------------------------------------------------------------
 
+import json
+
 from nautilus_trader.accounting.accounts.base import Account
 from nautilus_trader.cache.config import CacheConfig
 from nautilus_trader.cache.facade import CacheDatabaseFacade
@@ -48,6 +50,7 @@ from nautilus_trader.model.identifiers import AccountId
 from nautilus_trader.model.identifiers import ClientOrderId
 from nautilus_trader.model.identifiers import InstrumentId
 from nautilus_trader.model.identifiers import PositionId
+from nautilus_trader.model.identifiers import TraderId
 from nautilus_trader.model.instruments import Instrument
 from nautilus_trader.model.objects import Currency
 from nautilus_trader.model.objects import Money
@@ -58,15 +61,45 @@ from nautilus_trader.model.position import Position
 class CachePostgresAdapter(CacheDatabaseFacade):
     def __init__(
         self,
+        trader_id: TraderId,
         config: CacheConfig | None = None,
     ) -> None:
-        if config:
+        if config is None:
             config = CacheConfig()
         super().__init__(config)
-        self._backing: PostgresCacheDatabase = PostgresCacheDatabase.connect()
+        if config.use_instance_id:
+            raise ValueError("PostgreSQL general documents do not support use_instance_id")
+        database_config = (
+            {}
+            if config.database is None
+            else {
+                name: getattr(config.database, name)
+                for name in (
+                    "host",
+                    "port",
+                    "username",
+                    "password",
+                    "database",
+                    "ssl",
+                    "connection_timeout",
+                    "response_timeout",
+                    "number_of_retries",
+                    "exponent_base",
+                    "max_delay",
+                    "factor",
+                )
+            }
+        )
+        self._backing: PostgresCacheDatabase = PostgresCacheDatabase.connect(
+            nautilus_pyo3.TraderId.from_str(str(trader_id)),
+            json.dumps(database_config).encode(),
+        )
 
-    def dispose(self):
+    def close(self) -> None:
         self._backing.close()
+
+    def dispose(self) -> None:
+        self.close()
 
     def flush(self):
         self._backing.flush_db()

@@ -352,6 +352,12 @@ fn config_from_legacy_database(mut value: Value) -> PyResult<RedisCacheConfig> {
     }
 
     remove_legacy_selector(&mut value, "cache database")?;
+    if let Some(object) = value.as_object_mut()
+        && let Some(database) = object.remove("database")
+        && !database.is_null()
+    {
+        return Err(to_pyvalue_err("Redis database names are not supported"));
+    }
     serde_json::from_value(value).map_err(to_pyvalue_err)
 }
 
@@ -387,6 +393,22 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[rstest]
+    fn test_legacy_database_name_accepts_only_null() {
+        assert!(config_from_legacy_database(json!({"type":"redis","database":null})).is_ok());
+        assert!(config_from_legacy_database(json!({"type":"redis","database":"other"})).is_err());
+    }
+
+    #[rstest]
+    fn test_default_cache_config_accepts_serialized_database_name() {
+        let default = serde_json::to_value(CacheConfig::default()).unwrap();
+        let mut input = default.clone();
+        input["database"] = json!({"type": "redis", "database": null});
+        let (config, database) = parse_inputs(&serde_json::to_vec(&input).unwrap(), None).unwrap();
+        assert_eq!(serde_json::to_value(config).unwrap(), default);
+        assert_eq!(database, RedisCacheConfig::default());
+    }
 
     #[rstest]
     fn test_parse_inputs_accepts_legacy_database() {

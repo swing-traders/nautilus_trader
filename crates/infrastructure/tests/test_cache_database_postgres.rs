@@ -73,7 +73,14 @@ mod serial_tests {
     }
 
     async fn get_test_pg_cache_database() -> anyhow::Result<PostgresCacheDatabase> {
-        match tokio::time::timeout(Duration::from_secs(2), get_pg_cache_database()).await {
+        use nautilus_model::identifiers::TraderId;
+
+        match tokio::time::timeout(
+            Duration::from_secs(2),
+            get_pg_cache_database(TraderId::from("TESTER-000")),
+        )
+        .await
+        {
             Ok(result) => result.map_err(|e| {
                 anyhow::anyhow!("A running PostgreSQL service is required for this test: {e}")
             }),

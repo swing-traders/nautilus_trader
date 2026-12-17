@@ -45,22 +45,32 @@ use nautilus_model::{
     types::{Currency, Money},
 };
 use serde::{Deserialize, Serialize};
-use sqlx::{PgPool, postgres::PgConnectOptions};
+use sqlx::{
+    PgPool,
+    postgres::{PgConnectOptions, PgPoolOptions, PgSslMode},
+};
 use tokio::{time::Instant, try_join};
 use ustr::Ustr;
 
-use crate::sql::{
-    pg::{connect_pg, get_postgres_connect_options},
-    queries::DatabaseQueries,
-};
+use crate::sql::{pg::get_postgres_connect_options, queries::DatabaseQueries};
 
 // Task and connection names
 const CACHE_PROCESS: &str = "cache-process";
 
+fn blocking_recv<T>(rx: &std::sync::mpsc::Receiver<T>) -> Result<T, std::sync::mpsc::RecvError> {
+    let on_runtime = tokio::runtime::Handle::try_current()
+        .is_ok_and(|handle| handle.id() == get_runtime().handle().id());
+    if on_runtime {
+        tokio::task::block_in_place(|| rx.recv())
+    } else {
+        rx.recv()
+    }
+}
+
 /// Configuration for a Postgres-backed cache database.
 ///
 /// Missing fields are resolved from Postgres environment variables and then built-in defaults.
-#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 #[cfg_attr(
     feature = "python",
@@ -84,6 +94,81 @@ pub struct PostgresCacheConfig {
     pub password: Option<String>,
     /// The Postgres database name.
     pub database: Option<String>,
+    pub ssl: bool,
+    pub connection_timeout: u64,
+    pub response_timeout: u64,
+    pub number_of_retries: u32,
+    pub exponent_base: u64,
+    pub max_delay: u64,
+    pub factor: u64,
+}
+
+impl Default for PostgresCacheConfig {
+    fn default() -> Self {
+        Self {
+            host: None,
+            port: None,
+            username: None,
+            password: None,
+            database: None,
+            ssl: false,
+            connection_timeout: 20,
+            response_timeout: 20,
+            number_of_retries: 100,
+            exponent_base: 2,
+            max_delay: 1000,
+            factor: 2,
+        }
+    }
+}
+
+impl PostgresCacheConfig {
+    fn retry_delay(&self, index: u32) -> Duration {
+        Duration::from_millis(
+            self.factor
+                .saturating_mul(self.exponent_base.saturating_pow(index))
+                .min(self.max_delay),
+        )
+    }
+
+    async fn connect_pool(&self, options: PgConnectOptions) -> Result<PgPool, sqlx::Error> {
+        let statement_timeout = Duration::from_secs(self.response_timeout)
+            .as_millis()
+            .to_string();
+        self.connect_with_retries(|| {
+            let statement_timeout = statement_timeout.clone();
+            PgPoolOptions::new()
+                .acquire_timeout(Duration::from_secs(self.connection_timeout))
+                .after_connect(move |connection, _| {
+                    let statement_timeout = statement_timeout.clone();
+                    Box::pin(async move {
+                        sqlx::query("SELECT set_config('statement_timeout',$1,false)")
+                            .bind(statement_timeout)
+                            .execute(connection)
+                            .await?;
+                        Ok(())
+                    })
+                })
+                .connect_with(options.clone())
+        })
+        .await
+    }
+
+    async fn connect_with_retries<T, F, Fut>(&self, mut connect: F) -> Result<T, sqlx::Error>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<T, sqlx::Error>>,
+    {
+        for attempt in 0..=self.number_of_retries {
+            let result = connect().await;
+            match result {
+                Ok(pool) => return Ok(pool),
+                Err(e) if attempt == self.number_of_retries => return Err(e),
+                Err(_) => tokio::time::sleep(self.retry_delay(attempt)).await,
+            }
+        }
+        unreachable!("the final connection attempt returns")
+    }
 }
 
 impl Debug for PostgresCacheConfig {
@@ -95,6 +180,13 @@ impl Debug for PostgresCacheConfig {
             .field("username", &self.username)
             .field("password", &redacted)
             .field("database", &self.database)
+            .field("ssl", &self.ssl)
+            .field("connection_timeout", &self.connection_timeout)
+            .field("response_timeout", &self.response_timeout)
+            .field("number_of_retries", &self.number_of_retries)
+            .field("exponent_base", &self.exponent_base)
+            .field("max_delay", &self.max_delay)
+            .field("factor", &self.factor)
             .finish()
     }
 }
@@ -115,6 +207,77 @@ mod tests {
         assert_eq!(config.username, None);
         assert_eq!(config.password, None);
         assert_eq!(config.database, None);
+    }
+
+    #[rstest]
+    fn test_postgres_retry_backoff_is_bounded_and_saturating() {
+        let config = PostgresCacheConfig::default();
+        assert_eq!(config.retry_delay(0), Duration::from_millis(2));
+        assert_eq!(config.retry_delay(1), Duration::from_millis(4));
+        assert_eq!(config.retry_delay(u32::MAX), Duration::from_millis(1000));
+        let config = PostgresCacheConfig {
+            factor: u64::MAX,
+            ..config
+        };
+        assert_eq!(config.retry_delay(0), Duration::from_millis(1000));
+    }
+
+    #[tokio::test]
+    async fn test_postgres_connection_retry_count_and_terminal_failure() {
+        let config = PostgresCacheConfig {
+            number_of_retries: 2,
+            max_delay: 0,
+            ..Default::default()
+        };
+        let mut calls = 0;
+        let result: Result<(), _> = config
+            .connect_with_retries(|| {
+                calls += 1;
+                std::future::ready(Err(sqlx::Error::PoolClosed))
+            })
+            .await;
+        assert!(matches!(result, Err(sqlx::Error::PoolClosed)));
+        assert_eq!(calls, 3);
+        let mut calls = 0;
+        let result = config
+            .connect_with_retries(|| {
+                calls += 1;
+                std::future::ready(if calls == 1 {
+                    Err(sqlx::Error::PoolClosed)
+                } else {
+                    Ok(42)
+                })
+            })
+            .await
+            .unwrap();
+        assert_eq!(result, 42);
+        assert_eq!(calls, 2);
+    }
+
+    #[rstest]
+    fn test_postgres_connection_config_round_trip_and_redaction() {
+        let config = PostgresCacheConfig {
+            host: Some("test-host".to_string()),
+            port: Some(6543),
+            username: Some("test-user".to_string()),
+            password: Some("secret-password".to_string()),
+            database: Some("test-database".to_string()),
+            ssl: true,
+            connection_timeout: 3,
+            response_timeout: 4,
+            number_of_retries: 5,
+            exponent_base: 6,
+            max_delay: 7,
+            factor: 8,
+        };
+        let encoded = serde_json::to_vec(&config).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<PostgresCacheConfig>(&encoded).unwrap(),
+            config
+        );
+        let debug = format!("{config:?}");
+        assert!(!debug.contains("secret-password"));
+        assert!(debug.contains("***"));
     }
 
     #[rstest]
@@ -152,18 +315,15 @@ mod tests {
 impl CacheDatabaseFactory for PostgresCacheConfig {
     async fn create(
         &self,
-        _trader_id: TraderId,
+        trader_id: TraderId,
         _instance_id: UUID4,
-        _config: CacheConfig,
+        config: CacheConfig,
     ) -> anyhow::Result<Box<dyn CacheDatabaseAdapter>> {
-        let database = PostgresCacheDatabase::connect(
-            self.host.clone(),
-            self.port,
-            self.username.clone(),
-            self.password.clone(),
-            self.database.clone(),
-        )
-        .await?;
+        anyhow::ensure!(
+            !config.use_instance_id,
+            "PostgreSQL general documents do not support use_instance_id"
+        );
+        let database = PostgresCacheDatabase::connect(trader_id, self.clone()).await?;
         Ok(Box::new(database))
     }
 }
@@ -174,9 +334,11 @@ impl CacheDatabaseFactory for PostgresCacheConfig {
     pyo3::pyclass(module = "nautilus_trader.core.nautilus_pyo3.infrastructure")
 )]
 pub struct PostgresCacheDatabase {
+    pub trader_id: TraderId,
     pub pool: PgPool,
+    response_timeout: Duration,
     tx: tokio::sync::mpsc::UnboundedSender<DatabaseQuery>,
-    handle: tokio::task::JoinHandle<()>,
+    handle: Option<tokio::task::JoinHandle<()>>,
 }
 
 #[allow(
@@ -186,7 +348,7 @@ pub struct PostgresCacheDatabase {
 #[derive(Debug, Clone)]
 pub enum DatabaseQuery {
     Close,
-    Add(String, Vec<u8>),
+    Add(TraderId, String, Vec<u8>),
     AddCurrency(Currency),
     AddInstrument(InstrumentAny),
     AddOrder(OrderInitialized, Option<ClientId>),
@@ -211,39 +373,47 @@ impl PostgresCacheDatabase {
     ///
     /// Returns an error if establishing the database connection fails.
     ///
-    /// # Panics
-    ///
-    /// Panics if the internal Postgres pool connection attempt (`connect_pg`) unwraps on error.
     pub async fn connect(
-        host: Option<String>,
-        port: Option<u16>,
-        username: Option<String>,
-        password: Option<String>,
-        database: Option<String>,
+        trader_id: TraderId,
+        config: PostgresCacheConfig,
     ) -> Result<Self, sqlx::Error> {
-        let pg_connect_options =
-            get_postgres_connect_options(host, port, username, password, database);
-        let pool = connect_pg(pg_connect_options.clone().into()).await.unwrap();
+        let options: PgConnectOptions = get_postgres_connect_options(
+            config.host.clone(),
+            config.port,
+            config.username.clone(),
+            config.password.clone(),
+            config.database.clone(),
+        )
+        .into();
+        let options = options.ssl_mode(if config.ssl {
+            PgSslMode::VerifyFull
+        } else {
+            PgSslMode::Disable
+        });
+        let pool = config.connect_pool(options.clone()).await?;
         check_schema_migrated(&pool).await?;
+        let writer_pool = config.connect_pool(options).await?;
+        let response_timeout = Duration::from_secs(config.response_timeout);
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<DatabaseQuery>();
 
         let handle = get_runtime().spawn(async move {
-            Box::pin(Self::process_commands(
-                rx,
-                pg_connect_options.clone().into(),
-            ))
-            .await;
+            Box::pin(Self::process_commands(rx, writer_pool, response_timeout)).await;
         });
-        Ok(Self { pool, tx, handle })
+        Ok(Self {
+            trader_id,
+            pool,
+            response_timeout,
+            tx,
+            handle: Some(handle),
+        })
     }
 
     async fn process_commands(
         mut rx: tokio::sync::mpsc::UnboundedReceiver<DatabaseQuery>,
-        pg_connect_options: PgConnectOptions,
+        pool: PgPool,
+        response_timeout: Duration,
     ) {
         log_task_started(CACHE_PROCESS);
-
-        let pool = connect_pg(pg_connect_options).await.unwrap();
 
         // Buffering
         let mut buffer: VecDeque<DatabaseQuery> = VecDeque::new();
@@ -266,6 +436,7 @@ impl PostgresCacheDatabase {
                         &mut buffer,
                         buffer_interval,
                         &pool,
+                        response_timeout,
                     ))
                     .await;
 
@@ -274,16 +445,17 @@ impl PostgresCacheDatabase {
                     }
                 }
                 () = &mut flush_timer, if !buffer_interval.is_zero() => {
-                    flush_buffer(&mut buffer, &pool, &mut flush_timer, buffer_interval).await;
+                    flush_buffer(&mut buffer, &pool, &mut flush_timer, buffer_interval, response_timeout).await;
                 }
             }
         }
 
         if !buffer.is_empty() {
-            drain_buffer(&pool, &mut buffer).await;
+            drain_buffer(&pool, &mut buffer, response_timeout).await;
         }
 
         log_task_stopped(CACHE_PROCESS);
+        pool.close().await;
     }
 }
 
@@ -292,7 +464,27 @@ impl PostgresCacheDatabase {
 // Both directions of the mismatch are otherwise silent: `numeric -> double precision` is an
 // implicit cast so writes truncate, and the row readers use `.ok().flatten()` so reads degrade
 // to `None`. A column absent altogether is left to the query that first touches it.
-async fn check_schema_migrated(pool: &PgPool) -> Result<(), sqlx::Error> {
+pub(crate) async fn check_schema_migrated(pool: &PgPool) -> Result<(), sqlx::Error> {
+    let owned: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema='public' AND table_name='general'
+              AND column_name='trader_id' AND data_type='text' AND is_nullable='NO'
+         ) AND (
+            SELECT array_agg(a.attname::text ORDER BY array_position(c.conkey,a.attnum))
+            FROM pg_constraint c
+            JOIN pg_attribute a ON a.attrelid=c.conrelid AND a.attnum=ANY(c.conkey)
+            WHERE c.conrelid=to_regclass('public.general') AND c.contype='p'
+         ) IS NOT DISTINCT FROM ARRAY['trader_id','id']::text[]",
+    )
+    .fetch_one(pool)
+    .await?;
+
+    if !owned {
+        return Err(sqlx::Error::Configuration(
+            "Postgres general ownership schema is required: run `nautilus database migrate-general --owners PATH`".into(),
+        ));
+    }
     let stale: Vec<String> = sqlx::query_scalar(
         "SELECT table_name || '.' || column_name || ' (' || data_type || ')'
         FROM information_schema.columns
@@ -322,6 +514,7 @@ async fn handle_query(
     buffer: &mut VecDeque<DatabaseQuery>,
     buffer_interval: Duration,
     pool: &PgPool,
+    response_timeout: Duration,
 ) -> ControlFlow<()> {
     let Some(msg) = maybe_msg else {
         log::debug!("Command channel closed");
@@ -330,7 +523,7 @@ async fn handle_query(
 
     if matches!(msg, DatabaseQuery::Close) {
         if !buffer.is_empty() {
-            drain_buffer(pool, buffer).await;
+            drain_buffer(pool, buffer, response_timeout).await;
         }
         return ControlFlow::Break(());
     }
@@ -338,7 +531,7 @@ async fn handle_query(
     buffer.push_back(msg);
 
     if buffer_interval.is_zero() {
-        drain_buffer(pool, buffer).await;
+        drain_buffer(pool, buffer, response_timeout).await;
     }
 
     ControlFlow::Continue(())
@@ -349,9 +542,10 @@ async fn flush_buffer(
     pool: &PgPool,
     flush_timer: &mut Pin<&mut tokio::time::Sleep>,
     buffer_interval: Duration,
+    response_timeout: Duration,
 ) {
     if !buffer.is_empty() {
-        drain_buffer(pool, buffer).await;
+        drain_buffer(pool, buffer, response_timeout).await;
     }
     flush_timer.as_mut().reset(Instant::now() + buffer_interval);
 }
@@ -361,52 +555,29 @@ async fn flush_buffer(
 /// # Errors
 ///
 /// Returns an error if connecting to the database or initializing the cache adapter fails.
-pub async fn get_pg_cache_database() -> anyhow::Result<PostgresCacheDatabase> {
-    let connect_options = get_postgres_connect_options(None, None, None, None, None);
-    Ok(PostgresCacheDatabase::connect(
-        Some(connect_options.host),
-        Some(connect_options.port),
-        Some(connect_options.username),
-        Some(connect_options.password),
-        Some(connect_options.database),
-    )
-    .await?)
+pub async fn get_pg_cache_database(trader_id: TraderId) -> anyhow::Result<PostgresCacheDatabase> {
+    Ok(PostgresCacheDatabase::connect(trader_id, PostgresCacheConfig::default()).await?)
 }
 
 #[async_trait::async_trait]
 impl CacheDatabaseAdapter for PostgresCacheDatabase {
     fn close(&mut self) -> anyhow::Result<()> {
+        let Some(handle) = self.handle.take() else {
+            return Ok(());
+        };
         let pool = self.pool.clone();
         let (tx, rx) = std::sync::mpsc::channel();
-
-        log::debug!("Closing connection pool");
-
-        tokio::task::block_in_place(|| {
-            get_runtime().block_on(async {
-                pool.close().await;
-
-                if let Err(e) = tx.send(()) {
-                    log::error!("Error closing pool: {e:?}");
-                }
-            });
-        });
-
-        // Cancel message handling task
-        if let Err(e) = self.tx.send(DatabaseQuery::Close) {
-            log::warn!("Error sending close: {e:?}");
-        }
-
+        let sent = self
+            .tx
+            .send(DatabaseQuery::Close)
+            .map_err(anyhow::Error::from);
         log_task_awaiting("cache-write");
-
-        tokio::task::block_in_place(|| {
-            if let Err(e) = get_runtime().block_on(&mut self.handle) {
-                log::error!("Error awaiting task 'cache-write': {e:?}");
-            }
+        get_runtime().spawn(async move {
+            let result = handle.await.map_err(anyhow::Error::from).and(sent);
+            pool.close().await;
+            let _ = tx.send(result);
         });
-
-        log::debug!("Closed");
-
-        Ok(rx.recv()?)
+        blocking_recv(&rx)?
     }
 
     fn flush(&mut self) -> anyhow::Result<()> {
@@ -458,30 +629,25 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
 
     fn load(&self) -> anyhow::Result<AHashMap<String, Bytes>> {
         let pool = self.pool.clone();
+        let trader_id = self.trader_id;
+        let response_timeout = self.response_timeout;
         let (tx, rx) = std::sync::mpsc::channel();
 
-        tokio::spawn(async move {
-            let result = DatabaseQueries::load(&pool).await;
-            match result {
-                Ok(items) => {
-                    let mapping = items
-                        .into_iter()
-                        .map(|(k, v)| (k, Bytes::from(v)))
-                        .collect();
-
-                    if let Err(e) = tx.send(mapping) {
-                        log::error!("Failed to send general items: {e:?}");
-                    }
-                }
-                Err(e) => {
-                    log::error!("Failed to load general items: {e:?}");
-                    if let Err(e) = tx.send(AHashMap::new()) {
-                        log::error!("Failed to send empty general items: {e:?}");
-                    }
-                }
-            }
+        get_runtime().spawn(async move {
+            let result =
+                tokio::time::timeout(response_timeout, DatabaseQueries::load(&pool, &trader_id))
+                    .await
+                    .map_err(anyhow::Error::from)
+                    .and_then(std::convert::identity)
+                    .map(|items| {
+                        items
+                            .into_iter()
+                            .map(|(key, value)| (key, Bytes::from(value)))
+                            .collect()
+                    });
+            let _ = tx.send(result);
         });
-        Ok(rx.recv()?)
+        blocking_recv(&rx)?
     }
 
     async fn load_currencies(&self) -> anyhow::Result<AHashMap<Ustr, Currency>> {
@@ -823,7 +989,7 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
     }
 
     fn add(&self, key: String, value: Bytes) -> anyhow::Result<()> {
-        let query = DatabaseQuery::Add(key, value.into());
+        let query = DatabaseQuery::Add(self.trader_id, key, value.into());
         self.tx
             .send(query)
             .map_err(|e| anyhow::anyhow!("Failed to send query to database message handler: {e}"))
@@ -1221,126 +1387,166 @@ fn position_last_event(position: &Position) -> anyhow::Result<OrderFilled> {
     clippy::too_many_lines,
     reason = "database command dispatch enumerates each cache query variant explicitly"
 )]
-async fn drain_buffer(pool: &PgPool, buffer: &mut VecDeque<DatabaseQuery>) {
+async fn drain_buffer(
+    pool: &PgPool,
+    buffer: &mut VecDeque<DatabaseQuery>,
+    response_timeout: Duration,
+) {
     for cmd in buffer.drain(..) {
-        let result: anyhow::Result<()> = match cmd {
-            DatabaseQuery::Close => Ok(()),
-            DatabaseQuery::Add(key, value) => DatabaseQueries::add(pool, key, value).await,
-            DatabaseQuery::AddCurrency(currency) => {
-                DatabaseQueries::add_currency(pool, currency).await
+        let result: anyhow::Result<()> = tokio::time::timeout(response_timeout, async {
+            match cmd {
+                DatabaseQuery::Close => Ok(()),
+                DatabaseQuery::Add(trader_id, key, value) => {
+                    DatabaseQueries::add(pool, &trader_id, key, value).await
+                }
+                DatabaseQuery::AddCurrency(currency) => {
+                    DatabaseQueries::add_currency(pool, currency).await
+                }
+                DatabaseQuery::AddInstrument(instrument_any) => match instrument_any {
+                    InstrumentAny::Betting(instrument) => {
+                        DatabaseQueries::add_instrument(pool, "BETTING", Box::new(instrument)).await
+                    }
+                    InstrumentAny::BinaryOption(instrument) => {
+                        DatabaseQueries::add_instrument(pool, "BINARY_OPTION", Box::new(instrument))
+                            .await
+                    }
+                    InstrumentAny::CryptoFuture(instrument) => {
+                        DatabaseQueries::add_instrument(pool, "CRYPTO_FUTURE", Box::new(instrument))
+                            .await
+                    }
+                    InstrumentAny::CryptoFuturesSpread(instrument) => {
+                        DatabaseQueries::add_instrument(
+                            pool,
+                            "CRYPTO_FUTURES_SPREAD",
+                            Box::new(instrument),
+                        )
+                        .await
+                    }
+                    InstrumentAny::CryptoOption(instrument) => {
+                        DatabaseQueries::add_instrument(pool, "CRYPTO_OPTION", Box::new(instrument))
+                            .await
+                    }
+                    InstrumentAny::CryptoOptionSpread(instrument) => {
+                        DatabaseQueries::add_instrument(
+                            pool,
+                            "CRYPTO_OPTION_SPREAD",
+                            Box::new(instrument),
+                        )
+                        .await
+                    }
+                    InstrumentAny::CryptoPerpetual(instrument) => {
+                        DatabaseQueries::add_instrument(
+                            pool,
+                            "CRYPTO_PERPETUAL",
+                            Box::new(instrument),
+                        )
+                        .await
+                    }
+                    InstrumentAny::CurrencyPair(instrument) => {
+                        DatabaseQueries::add_instrument(pool, "CURRENCY_PAIR", Box::new(instrument))
+                            .await
+                    }
+                    InstrumentAny::Equity(equity) => {
+                        DatabaseQueries::add_instrument(pool, "EQUITY", Box::new(equity)).await
+                    }
+                    InstrumentAny::FuturesContract(instrument) => {
+                        DatabaseQueries::add_instrument(
+                            pool,
+                            "FUTURES_CONTRACT",
+                            Box::new(instrument),
+                        )
+                        .await
+                    }
+                    InstrumentAny::FuturesSpread(instrument) => {
+                        DatabaseQueries::add_instrument(
+                            pool,
+                            "FUTURES_SPREAD",
+                            Box::new(instrument),
+                        )
+                        .await
+                    }
+                    InstrumentAny::OptionContract(instrument) => {
+                        DatabaseQueries::add_instrument(
+                            pool,
+                            "OPTION_CONTRACT",
+                            Box::new(instrument),
+                        )
+                        .await
+                    }
+                    InstrumentAny::Commodity(instrument) => {
+                        DatabaseQueries::add_instrument(pool, "COMMODITY", Box::new(instrument))
+                            .await
+                    }
+                    InstrumentAny::IndexInstrument(instrument) => {
+                        DatabaseQueries::add_instrument(
+                            pool,
+                            "INDEX_INSTRUMENT",
+                            Box::new(instrument),
+                        )
+                        .await
+                    }
+                    InstrumentAny::Cfd(instrument) => {
+                        DatabaseQueries::add_instrument(pool, "CFD", Box::new(instrument)).await
+                    }
+                    InstrumentAny::OptionSpread(instrument) => {
+                        DatabaseQueries::add_instrument(pool, "OPTION_SPREAD", Box::new(instrument))
+                            .await
+                    }
+                    InstrumentAny::PerpetualContract(instrument) => {
+                        DatabaseQueries::add_instrument(
+                            pool,
+                            "PERPETUAL_CONTRACT",
+                            Box::new(instrument),
+                        )
+                        .await
+                    }
+                    InstrumentAny::TokenizedAsset(instrument) => {
+                        DatabaseQueries::add_instrument(
+                            pool,
+                            "TOKENIZED_ASSET",
+                            Box::new(instrument),
+                        )
+                        .await
+                    }
+                },
+                DatabaseQuery::AddOrder(event, client_id) => {
+                    DatabaseQueries::add_order(pool, event, client_id).await
+                }
+                DatabaseQuery::AddOrderSnapshot(snapshot) => {
+                    DatabaseQueries::add_order_snapshot(pool, snapshot).await
+                }
+                DatabaseQuery::AddPosition(position_id, event) => {
+                    DatabaseQueries::add_position(pool, position_id, &event).await
+                }
+                DatabaseQuery::AddPositionSnapshot(snapshot) => {
+                    DatabaseQueries::add_position_snapshot(pool, snapshot).await
+                }
+                DatabaseQuery::AddAccount(event, updated) => {
+                    DatabaseQueries::add_account(pool, updated, event).await
+                }
+                DatabaseQuery::AddSignal(signal) => {
+                    DatabaseQueries::add_signal(pool, &signal).await
+                }
+                DatabaseQuery::AddCustom(data) => {
+                    DatabaseQueries::add_custom_data(pool, &data).await
+                }
+                DatabaseQuery::AddQuote(quote) => DatabaseQueries::add_quote(pool, &quote).await,
+                DatabaseQuery::AddTrade(trade) => DatabaseQueries::add_trade(pool, &trade).await,
+                DatabaseQuery::AddBar(bar) => DatabaseQueries::add_bar(pool, &bar).await,
+                DatabaseQuery::UpdateOrder(event) => {
+                    DatabaseQueries::add_order_event(pool, event.into_boxed(), None).await
+                }
+                DatabaseQuery::UpdatePosition(event) => {
+                    DatabaseQueries::update_position(pool, &event).await
+                }
+                DatabaseQuery::IndexOrderPosition(client_order_id, position_id) => {
+                    DatabaseQueries::index_order_position(pool, client_order_id, position_id).await
+                }
             }
-            DatabaseQuery::AddInstrument(instrument_any) => match instrument_any {
-                InstrumentAny::Betting(instrument) => {
-                    DatabaseQueries::add_instrument(pool, "BETTING", Box::new(instrument)).await
-                }
-                InstrumentAny::BinaryOption(instrument) => {
-                    DatabaseQueries::add_instrument(pool, "BINARY_OPTION", Box::new(instrument))
-                        .await
-                }
-                InstrumentAny::CryptoFuture(instrument) => {
-                    DatabaseQueries::add_instrument(pool, "CRYPTO_FUTURE", Box::new(instrument))
-                        .await
-                }
-                InstrumentAny::CryptoFuturesSpread(instrument) => {
-                    DatabaseQueries::add_instrument(
-                        pool,
-                        "CRYPTO_FUTURES_SPREAD",
-                        Box::new(instrument),
-                    )
-                    .await
-                }
-                InstrumentAny::CryptoOption(instrument) => {
-                    DatabaseQueries::add_instrument(pool, "CRYPTO_OPTION", Box::new(instrument))
-                        .await
-                }
-                InstrumentAny::CryptoOptionSpread(instrument) => {
-                    DatabaseQueries::add_instrument(
-                        pool,
-                        "CRYPTO_OPTION_SPREAD",
-                        Box::new(instrument),
-                    )
-                    .await
-                }
-                InstrumentAny::CryptoPerpetual(instrument) => {
-                    DatabaseQueries::add_instrument(pool, "CRYPTO_PERPETUAL", Box::new(instrument))
-                        .await
-                }
-                InstrumentAny::CurrencyPair(instrument) => {
-                    DatabaseQueries::add_instrument(pool, "CURRENCY_PAIR", Box::new(instrument))
-                        .await
-                }
-                InstrumentAny::Equity(equity) => {
-                    DatabaseQueries::add_instrument(pool, "EQUITY", Box::new(equity)).await
-                }
-                InstrumentAny::FuturesContract(instrument) => {
-                    DatabaseQueries::add_instrument(pool, "FUTURES_CONTRACT", Box::new(instrument))
-                        .await
-                }
-                InstrumentAny::FuturesSpread(instrument) => {
-                    DatabaseQueries::add_instrument(pool, "FUTURES_SPREAD", Box::new(instrument))
-                        .await
-                }
-                InstrumentAny::OptionContract(instrument) => {
-                    DatabaseQueries::add_instrument(pool, "OPTION_CONTRACT", Box::new(instrument))
-                        .await
-                }
-                InstrumentAny::Commodity(instrument) => {
-                    DatabaseQueries::add_instrument(pool, "COMMODITY", Box::new(instrument)).await
-                }
-                InstrumentAny::IndexInstrument(instrument) => {
-                    DatabaseQueries::add_instrument(pool, "INDEX_INSTRUMENT", Box::new(instrument))
-                        .await
-                }
-                InstrumentAny::Cfd(instrument) => {
-                    DatabaseQueries::add_instrument(pool, "CFD", Box::new(instrument)).await
-                }
-                InstrumentAny::OptionSpread(instrument) => {
-                    DatabaseQueries::add_instrument(pool, "OPTION_SPREAD", Box::new(instrument))
-                        .await
-                }
-                InstrumentAny::PerpetualContract(instrument) => {
-                    DatabaseQueries::add_instrument(
-                        pool,
-                        "PERPETUAL_CONTRACT",
-                        Box::new(instrument),
-                    )
-                    .await
-                }
-                InstrumentAny::TokenizedAsset(instrument) => {
-                    DatabaseQueries::add_instrument(pool, "TOKENIZED_ASSET", Box::new(instrument))
-                        .await
-                }
-            },
-            DatabaseQuery::AddOrder(event, client_id) => {
-                DatabaseQueries::add_order(pool, event, client_id).await
-            }
-            DatabaseQuery::AddOrderSnapshot(snapshot) => {
-                DatabaseQueries::add_order_snapshot(pool, snapshot).await
-            }
-            DatabaseQuery::AddPosition(position_id, event) => {
-                DatabaseQueries::add_position(pool, position_id, &event).await
-            }
-            DatabaseQuery::AddPositionSnapshot(snapshot) => {
-                DatabaseQueries::add_position_snapshot(pool, snapshot).await
-            }
-            DatabaseQuery::AddAccount(event, updated) => {
-                DatabaseQueries::add_account(pool, updated, event).await
-            }
-            DatabaseQuery::AddSignal(signal) => DatabaseQueries::add_signal(pool, &signal).await,
-            DatabaseQuery::AddCustom(data) => DatabaseQueries::add_custom_data(pool, &data).await,
-            DatabaseQuery::AddQuote(quote) => DatabaseQueries::add_quote(pool, &quote).await,
-            DatabaseQuery::AddTrade(trade) => DatabaseQueries::add_trade(pool, &trade).await,
-            DatabaseQuery::AddBar(bar) => DatabaseQueries::add_bar(pool, &bar).await,
-            DatabaseQuery::UpdateOrder(event) => {
-                DatabaseQueries::add_order_event(pool, event.into_boxed(), None).await
-            }
-            DatabaseQuery::UpdatePosition(event) => {
-                DatabaseQueries::update_position(pool, &event).await
-            }
-            DatabaseQuery::IndexOrderPosition(client_order_id, position_id) => {
-                DatabaseQueries::index_order_position(pool, client_order_id, position_id).await
-            }
-        };
+        })
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(std::convert::identity);
 
         if let Err(e) = result {
             log::error!("Error on query: {e:?}");
