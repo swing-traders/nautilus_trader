@@ -35,7 +35,20 @@ class RedisBridgeDouble:
     def keys_general(self, prefix=""):
         if self.scan_error is not None:
             raise self.scan_error
-        return sorted(key for key in self.values if key.startswith(prefix))
+        return sorted(
+            key
+            for key, value in self.values.items()
+            if key.startswith(prefix) and isinstance(value, bytes)
+        )
+
+    def load_general_documents(self):
+        documents = {}
+
+        for key in sorted(self.values):
+            value = self.read_general(key)
+            if value is not None:
+                documents[key] = value
+        return documents
 
     def read_general(self, key):
         self.reads.append(key)
@@ -106,6 +119,7 @@ def test_redis_reload_and_listing_failures_keep_memory(redis_facade):
     cache = Cache(database=database)
     cache.cache_general()
     backing.values["positions:ledger"] = RuntimeError("WRONGTYPE")
+    assert backing.keys_general() == [""]
 
     with pytest.raises(RuntimeError, match="WRONGTYPE"):
         cache.cache_general()

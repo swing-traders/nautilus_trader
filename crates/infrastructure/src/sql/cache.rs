@@ -74,6 +74,14 @@ async fn with_response_timeout<T>(
     tokio::time::timeout(timeout, operation).await?
 }
 
+async fn reply_to_general_delete(
+    timeout: Duration,
+    reply: std::sync::mpsc::SyncSender<anyhow::Result<u64>>,
+    operation: impl std::future::Future<Output = anyhow::Result<u64>>,
+) {
+    let _ = reply.send(with_response_timeout(timeout, operation).await);
+}
+
 /// Configuration for a Postgres-backed cache database.
 ///
 /// Missing fields are resolved from Postgres environment variables and then built-in defaults.
@@ -139,23 +147,9 @@ impl PostgresCacheConfig {
     }
 
     async fn connect_pool(&self, options: PgConnectOptions) -> Result<PgPool, sqlx::Error> {
-        let statement_timeout = Duration::from_secs(self.response_timeout)
-            .as_millis()
-            .to_string();
         self.connect_with_retries(|| {
-            let statement_timeout = statement_timeout.clone();
             PgPoolOptions::new()
                 .acquire_timeout(Duration::from_secs(self.connection_timeout))
-                .after_connect(move |connection, _| {
-                    let statement_timeout = statement_timeout.clone();
-                    Box::pin(async move {
-                        sqlx::query("SELECT set_config('statement_timeout',$1,false)")
-                            .bind(statement_timeout)
-                            .execute(connection)
-                            .await?;
-                        Ok(())
-                    })
-                })
                 .connect_with(options.clone())
         })
         .await
@@ -217,20 +211,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_general_response_timeout_and_query_error_are_raised() {
-        let e = with_response_timeout(
-            Duration::from_millis(1),
-            std::future::pending::<anyhow::Result<u64>>(),
+    async fn test_general_delete_timeout_is_acknowledged_and_next_result_is_delivered() {
+        let (reply, rx) = std::sync::mpsc::sync_channel(1);
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            reply_to_general_delete(
+                Duration::from_millis(1),
+                reply,
+                std::future::pending::<anyhow::Result<u64>>(),
+            ),
         )
         .await
-        .unwrap_err();
-        assert!(e.downcast_ref::<tokio::time::error::Elapsed>().is_some());
-        let result: anyhow::Result<u64> = with_response_timeout(
+        .expect("delete acknowledgement must finish after its response timeout");
+        assert!(
+            rx.try_recv()
+                .unwrap()
+                .unwrap_err()
+                .downcast_ref::<tokio::time::error::Elapsed>()
+                .is_some()
+        );
+        let (reply, rx) = std::sync::mpsc::sync_channel(1);
+        reply_to_general_delete(
             Duration::from_secs(1),
+            reply,
             std::future::ready(Err(anyhow::anyhow!("query refused"))),
         )
         .await;
-        assert_eq!(result.unwrap_err().to_string(), "query refused");
+        assert_eq!(
+            rx.try_recv().unwrap().unwrap_err().to_string(),
+            "query refused"
+        );
+        let (reply, rx) = std::sync::mpsc::sync_channel(1);
+        reply_to_general_delete(Duration::from_secs(1), reply, std::future::ready(Ok(1))).await;
+        assert_eq!(rx.try_recv().unwrap().unwrap(), 1);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -713,16 +726,12 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
         let pool = self.pool.clone();
         let trader_id = *trader_id;
         let key = key.to_string();
-        let timeout = self.response_timeout;
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
 
         get_runtime().spawn(async move {
-            let result = with_response_timeout(
-                timeout,
-                DatabaseQueries::load_general(&pool, &trader_id, &key),
-            )
-            .await
-            .map(|value| value.map(Bytes::from));
+            let result = DatabaseQueries::load_general(&pool, &trader_id, &key)
+                .await
+                .map(|value| value.map(Bytes::from));
             let _ = tx.send(result);
         });
         blocking_recv(&rx)?
@@ -830,19 +839,15 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
     fn load(&self) -> anyhow::Result<AHashMap<String, Bytes>> {
         let pool = self.pool.clone();
         let trader_id = self.trader_id;
-        let response_timeout = self.response_timeout;
         let (tx, rx) = std::sync::mpsc::channel();
 
         get_runtime().spawn(async move {
-            let result =
-                with_response_timeout(response_timeout, DatabaseQueries::load(&pool, &trader_id))
-                    .await
-                    .map(|items| {
-                        items
-                            .into_iter()
-                            .map(|(key, value)| (key, Bytes::from(value)))
-                            .collect()
-                    });
+            let result = DatabaseQueries::load(&pool, &trader_id).await.map(|items| {
+                items
+                    .into_iter()
+                    .map(|(key, value)| (key, Bytes::from(value)))
+                    .collect()
+            });
             let _ = tx.send(result);
         });
         blocking_recv(&rx)?
@@ -1591,178 +1596,142 @@ async fn drain_buffer(
     response_timeout: Duration,
 ) {
     for cmd in buffer.drain(..) {
-        let delete_reply = match &cmd {
-            DatabaseQuery::DeleteGeneral { reply, .. } => Some(reply.clone()),
-            _ => None,
-        };
-        let result: anyhow::Result<()> = with_response_timeout(response_timeout, async {
-            match cmd {
-                DatabaseQuery::Close => Ok(()),
-                DatabaseQuery::DeleteGeneral {
-                    trader_id,
-                    key,
+        let result: anyhow::Result<()> = match cmd {
+            DatabaseQuery::Close => Ok(()),
+            DatabaseQuery::DeleteGeneral {
+                trader_id,
+                key,
+                reply,
+            } => {
+                reply_to_general_delete(
+                    response_timeout,
                     reply,
-                } => {
-                    let result = DatabaseQueries::delete_general(pool, &trader_id, &key).await;
-                    let _ = reply.send(result);
-                    Ok(())
-                }
-                DatabaseQuery::Add(trader_id, key, value) => {
-                    DatabaseQueries::add(pool, &trader_id, key, value).await
-                }
-                DatabaseQuery::AddCurrency(currency) => {
-                    DatabaseQueries::add_currency(pool, currency).await
-                }
-                DatabaseQuery::AddInstrument(instrument_any) => match instrument_any {
-                    InstrumentAny::Betting(instrument) => {
-                        DatabaseQueries::add_instrument(pool, "BETTING", Box::new(instrument)).await
-                    }
-                    InstrumentAny::BinaryOption(instrument) => {
-                        DatabaseQueries::add_instrument(pool, "BINARY_OPTION", Box::new(instrument))
-                            .await
-                    }
-                    InstrumentAny::CryptoFuture(instrument) => {
-                        DatabaseQueries::add_instrument(pool, "CRYPTO_FUTURE", Box::new(instrument))
-                            .await
-                    }
-                    InstrumentAny::CryptoFuturesSpread(instrument) => {
-                        DatabaseQueries::add_instrument(
-                            pool,
-                            "CRYPTO_FUTURES_SPREAD",
-                            Box::new(instrument),
-                        )
-                        .await
-                    }
-                    InstrumentAny::CryptoOption(instrument) => {
-                        DatabaseQueries::add_instrument(pool, "CRYPTO_OPTION", Box::new(instrument))
-                            .await
-                    }
-                    InstrumentAny::CryptoOptionSpread(instrument) => {
-                        DatabaseQueries::add_instrument(
-                            pool,
-                            "CRYPTO_OPTION_SPREAD",
-                            Box::new(instrument),
-                        )
-                        .await
-                    }
-                    InstrumentAny::CryptoPerpetual(instrument) => {
-                        DatabaseQueries::add_instrument(
-                            pool,
-                            "CRYPTO_PERPETUAL",
-                            Box::new(instrument),
-                        )
-                        .await
-                    }
-                    InstrumentAny::CurrencyPair(instrument) => {
-                        DatabaseQueries::add_instrument(pool, "CURRENCY_PAIR", Box::new(instrument))
-                            .await
-                    }
-                    InstrumentAny::Equity(equity) => {
-                        DatabaseQueries::add_instrument(pool, "EQUITY", Box::new(equity)).await
-                    }
-                    InstrumentAny::FuturesContract(instrument) => {
-                        DatabaseQueries::add_instrument(
-                            pool,
-                            "FUTURES_CONTRACT",
-                            Box::new(instrument),
-                        )
-                        .await
-                    }
-                    InstrumentAny::FuturesSpread(instrument) => {
-                        DatabaseQueries::add_instrument(
-                            pool,
-                            "FUTURES_SPREAD",
-                            Box::new(instrument),
-                        )
-                        .await
-                    }
-                    InstrumentAny::OptionContract(instrument) => {
-                        DatabaseQueries::add_instrument(
-                            pool,
-                            "OPTION_CONTRACT",
-                            Box::new(instrument),
-                        )
-                        .await
-                    }
-                    InstrumentAny::Commodity(instrument) => {
-                        DatabaseQueries::add_instrument(pool, "COMMODITY", Box::new(instrument))
-                            .await
-                    }
-                    InstrumentAny::IndexInstrument(instrument) => {
-                        DatabaseQueries::add_instrument(
-                            pool,
-                            "INDEX_INSTRUMENT",
-                            Box::new(instrument),
-                        )
-                        .await
-                    }
-                    InstrumentAny::Cfd(instrument) => {
-                        DatabaseQueries::add_instrument(pool, "CFD", Box::new(instrument)).await
-                    }
-                    InstrumentAny::OptionSpread(instrument) => {
-                        DatabaseQueries::add_instrument(pool, "OPTION_SPREAD", Box::new(instrument))
-                            .await
-                    }
-                    InstrumentAny::PerpetualContract(instrument) => {
-                        DatabaseQueries::add_instrument(
-                            pool,
-                            "PERPETUAL_CONTRACT",
-                            Box::new(instrument),
-                        )
-                        .await
-                    }
-                    InstrumentAny::TokenizedAsset(instrument) => {
-                        DatabaseQueries::add_instrument(
-                            pool,
-                            "TOKENIZED_ASSET",
-                            Box::new(instrument),
-                        )
-                        .await
-                    }
-                },
-                DatabaseQuery::AddOrder(event, client_id) => {
-                    DatabaseQueries::add_order(pool, event, client_id).await
-                }
-                DatabaseQuery::AddOrderSnapshot(snapshot) => {
-                    DatabaseQueries::add_order_snapshot(pool, snapshot).await
-                }
-                DatabaseQuery::AddPosition(position_id, event) => {
-                    DatabaseQueries::add_position(pool, position_id, &event).await
-                }
-                DatabaseQuery::AddPositionSnapshot(snapshot) => {
-                    DatabaseQueries::add_position_snapshot(pool, snapshot).await
-                }
-                DatabaseQuery::AddAccount(event, updated) => {
-                    DatabaseQueries::add_account(pool, updated, event).await
-                }
-                DatabaseQuery::AddSignal(signal) => {
-                    DatabaseQueries::add_signal(pool, &signal).await
-                }
-                DatabaseQuery::AddCustom(data) => {
-                    DatabaseQueries::add_custom_data(pool, &data).await
-                }
-                DatabaseQuery::AddQuote(quote) => DatabaseQueries::add_quote(pool, &quote).await,
-                DatabaseQuery::AddTrade(trade) => DatabaseQueries::add_trade(pool, &trade).await,
-                DatabaseQuery::AddBar(bar) => DatabaseQueries::add_bar(pool, &bar).await,
-                DatabaseQuery::UpdateOrder(event) => {
-                    DatabaseQueries::add_order_event(pool, event.into_boxed(), None).await
-                }
-                DatabaseQuery::UpdatePosition(event) => {
-                    DatabaseQueries::update_position(pool, &event).await
-                }
-                DatabaseQuery::IndexOrderPosition(client_order_id, position_id) => {
-                    DatabaseQueries::index_order_position(pool, client_order_id, position_id).await
-                }
+                    DatabaseQueries::delete_general(pool, &trader_id, &key),
+                )
+                .await;
+                Ok(())
             }
-        })
-        .await;
+            DatabaseQuery::Add(trader_id, key, value) => {
+                DatabaseQueries::add(pool, &trader_id, key, value).await
+            }
+            DatabaseQuery::AddCurrency(currency) => {
+                DatabaseQueries::add_currency(pool, currency).await
+            }
+            DatabaseQuery::AddInstrument(instrument_any) => match instrument_any {
+                InstrumentAny::Betting(instrument) => {
+                    DatabaseQueries::add_instrument(pool, "BETTING", Box::new(instrument)).await
+                }
+                InstrumentAny::BinaryOption(instrument) => {
+                    DatabaseQueries::add_instrument(pool, "BINARY_OPTION", Box::new(instrument))
+                        .await
+                }
+                InstrumentAny::CryptoFuture(instrument) => {
+                    DatabaseQueries::add_instrument(pool, "CRYPTO_FUTURE", Box::new(instrument))
+                        .await
+                }
+                InstrumentAny::CryptoFuturesSpread(instrument) => {
+                    DatabaseQueries::add_instrument(
+                        pool,
+                        "CRYPTO_FUTURES_SPREAD",
+                        Box::new(instrument),
+                    )
+                    .await
+                }
+                InstrumentAny::CryptoOption(instrument) => {
+                    DatabaseQueries::add_instrument(pool, "CRYPTO_OPTION", Box::new(instrument))
+                        .await
+                }
+                InstrumentAny::CryptoOptionSpread(instrument) => {
+                    DatabaseQueries::add_instrument(
+                        pool,
+                        "CRYPTO_OPTION_SPREAD",
+                        Box::new(instrument),
+                    )
+                    .await
+                }
+                InstrumentAny::CryptoPerpetual(instrument) => {
+                    DatabaseQueries::add_instrument(pool, "CRYPTO_PERPETUAL", Box::new(instrument))
+                        .await
+                }
+                InstrumentAny::CurrencyPair(instrument) => {
+                    DatabaseQueries::add_instrument(pool, "CURRENCY_PAIR", Box::new(instrument))
+                        .await
+                }
+                InstrumentAny::Equity(equity) => {
+                    DatabaseQueries::add_instrument(pool, "EQUITY", Box::new(equity)).await
+                }
+                InstrumentAny::FuturesContract(instrument) => {
+                    DatabaseQueries::add_instrument(pool, "FUTURES_CONTRACT", Box::new(instrument))
+                        .await
+                }
+                InstrumentAny::FuturesSpread(instrument) => {
+                    DatabaseQueries::add_instrument(pool, "FUTURES_SPREAD", Box::new(instrument))
+                        .await
+                }
+                InstrumentAny::OptionContract(instrument) => {
+                    DatabaseQueries::add_instrument(pool, "OPTION_CONTRACT", Box::new(instrument))
+                        .await
+                }
+                InstrumentAny::Commodity(instrument) => {
+                    DatabaseQueries::add_instrument(pool, "COMMODITY", Box::new(instrument)).await
+                }
+                InstrumentAny::IndexInstrument(instrument) => {
+                    DatabaseQueries::add_instrument(pool, "INDEX_INSTRUMENT", Box::new(instrument))
+                        .await
+                }
+                InstrumentAny::Cfd(instrument) => {
+                    DatabaseQueries::add_instrument(pool, "CFD", Box::new(instrument)).await
+                }
+                InstrumentAny::OptionSpread(instrument) => {
+                    DatabaseQueries::add_instrument(pool, "OPTION_SPREAD", Box::new(instrument))
+                        .await
+                }
+                InstrumentAny::PerpetualContract(instrument) => {
+                    DatabaseQueries::add_instrument(
+                        pool,
+                        "PERPETUAL_CONTRACT",
+                        Box::new(instrument),
+                    )
+                    .await
+                }
+                InstrumentAny::TokenizedAsset(instrument) => {
+                    DatabaseQueries::add_instrument(pool, "TOKENIZED_ASSET", Box::new(instrument))
+                        .await
+                }
+            },
+            DatabaseQuery::AddOrder(event, client_id) => {
+                DatabaseQueries::add_order(pool, event, client_id).await
+            }
+            DatabaseQuery::AddOrderSnapshot(snapshot) => {
+                DatabaseQueries::add_order_snapshot(pool, snapshot).await
+            }
+            DatabaseQuery::AddPosition(position_id, event) => {
+                DatabaseQueries::add_position(pool, position_id, &event).await
+            }
+            DatabaseQuery::AddPositionSnapshot(snapshot) => {
+                DatabaseQueries::add_position_snapshot(pool, snapshot).await
+            }
+            DatabaseQuery::AddAccount(event, updated) => {
+                DatabaseQueries::add_account(pool, updated, event).await
+            }
+            DatabaseQuery::AddSignal(signal) => DatabaseQueries::add_signal(pool, &signal).await,
+            DatabaseQuery::AddCustom(data) => DatabaseQueries::add_custom_data(pool, &data).await,
+            DatabaseQuery::AddQuote(quote) => DatabaseQueries::add_quote(pool, &quote).await,
+            DatabaseQuery::AddTrade(trade) => DatabaseQueries::add_trade(pool, &trade).await,
+            DatabaseQuery::AddBar(bar) => DatabaseQueries::add_bar(pool, &bar).await,
+            DatabaseQuery::UpdateOrder(event) => {
+                DatabaseQueries::add_order_event(pool, event.into_boxed(), None).await
+            }
+            DatabaseQuery::UpdatePosition(event) => {
+                DatabaseQueries::update_position(pool, &event).await
+            }
+            DatabaseQuery::IndexOrderPosition(client_order_id, position_id) => {
+                DatabaseQueries::index_order_position(pool, client_order_id, position_id).await
+            }
+        };
 
         if let Err(e) = result {
-            if let Some(reply) = delete_reply {
-                let _ = reply.send(Err(e));
-            } else {
-                log::error!("Error on query: {e:?}");
-            }
+            log::error!("Error on query: {e:?}");
         }
     }
 }

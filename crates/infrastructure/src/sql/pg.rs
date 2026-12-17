@@ -703,8 +703,12 @@ async fn migrate_general_owners_on(
     .await;
 
     if let Err(e) = result {
-        connection.execute_migration("ROLLBACK;", None).await?;
-        return Err(e);
+        let original = e;
+
+        if let Err(e) = connection.execute_migration("ROLLBACK;", None).await {
+            anyhow::bail!("{original}; rollback failed: {e}");
+        }
+        return Err(original);
     }
     Ok(())
 }
@@ -833,6 +837,7 @@ mod tests {
         checks: Vec<usize>,
         fail_prefix: Option<&'static str>,
         fail_check: Option<usize>,
+        rollback_fails: bool,
     }
 
     #[async_trait::async_trait]
@@ -852,6 +857,10 @@ mod tests {
         ) -> anyhow::Result<()> {
             self.statements
                 .push((statement.to_string(), manifest.map(str::to_string)));
+
+            if statement == "ROLLBACK;" && self.rollback_fails {
+                anyhow::bail!("rollback refused");
+            }
 
             if self
                 .fail_prefix
@@ -931,6 +940,32 @@ mod tests {
                 .statements
                 .iter()
                 .any(|(sql, _)| sql == "COMMIT;")
+        );
+    }
+
+    #[tokio::test]
+    async fn general_owner_migration_reports_original_failure_before_rollback_failure() {
+        let mut connection = MigrationConnectionDouble {
+            fail_prefix: Some("ALTER TABLE"),
+            rollback_fails: true,
+            ..Default::default()
+        };
+        let e = migrate_general_owners_on(&mut connection, &[])
+            .await
+            .unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "query refused; rollback failed: rollback refused"
+        );
+        assert_eq!(
+            connection.statements.last().unwrap(),
+            &("ROLLBACK;".to_string(), None)
+        );
+        assert!(
+            !connection
+                .statements
+                .iter()
+                .any(|(statement, _)| statement == "COMMIT;")
         );
     }
 

@@ -152,6 +152,24 @@ impl RedisCacheDatabase {
             .map_err(to_pyruntime_err)
     }
 
+    /// Loads local general documents, raising on non-string values.
+    ///
+    /// # Errors
+    ///
+    /// Returns scan, GET or channel errors without omitting failed documents.
+    #[pyo3(name = "load_general_documents")]
+    #[gen_stub(override_return_type(type_repr = "dict[str, bytes]"))]
+    fn py_load_general_documents(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
+        let documents = py
+            .detach(|| self.load_general_documents())
+            .map_err(to_pyruntime_err)?;
+        let result = PyDict::new(py);
+        for (key, value) in documents {
+            result.set_item(key, PyBytes::new(py, &value))?;
+        }
+        Ok(result.unbind())
+    }
+
     /// Reads one local general key, preserving the difference between absent and empty.
     ///
     /// # Errors

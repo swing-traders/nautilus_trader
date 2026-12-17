@@ -5,9 +5,6 @@ large-data-tests = { max-threads = 1 }
 [profile.default]
 # Default settings
 
-[profile.unit]
-default-filter = 'kind(lib) & not test(serial_tests)'
-
 [profile.ci]
 # GitHub Actions runners have 4 vCPUs and 16GB RAM.
 # Limit parallelism to avoid OOM kills from too many concurrent test processes.

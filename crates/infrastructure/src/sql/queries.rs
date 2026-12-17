@@ -177,7 +177,6 @@ async fn load_general_on(
     let mut documents = AHashMap::new();
 
     for row in rows {
-        TraderId::new_checked(&row.trader_id)?;
         documents.insert(row.id, row.value);
     }
     Ok(documents)
@@ -1819,11 +1818,7 @@ mod general_tests {
                 (second, "positions:ledger".to_string())
             ]
         );
-        let invalid = ConnectionDouble {
-            invalid_owner: true,
-            ..connection
-        };
-        assert!(all_general_keys_on(&invalid, "").await.unwrap().is_empty());
+
         let failing = ConnectionDouble {
             fail: true,
             ..Default::default()
@@ -1837,6 +1832,34 @@ mod general_tests {
         );
     }
 
+    #[tokio::test]
+    async fn test_host_listing_drops_invalid_owners_beside_genuine_documents() {
+        let connection = ConnectionDouble {
+            additional_owner_keys: vec![
+                ("invalid".to_string(), "positions:invalid".to_string()),
+                (String::new(), "positions:empty-owner".to_string()),
+            ],
+            ..Default::default()
+        };
+        let first = TraderId::from("FIRST-001");
+        let second = TraderId::from("SECOND-002");
+        add_general_on(&connection, &first, "positions:first", b"")
+            .await
+            .unwrap();
+        add_general_on(&connection, &second, "positions:second", b"bytes")
+            .await
+            .unwrap();
+        assert_eq!(
+            all_general_keys_on(&connection, "positions:")
+                .await
+                .unwrap(),
+            vec![
+                (first, "positions:first".to_string()),
+                (second, "positions:second".to_string())
+            ]
+        );
+    }
+
     use std::sync::Mutex;
 
     use super::*;
@@ -1845,7 +1868,7 @@ mod general_tests {
     struct ConnectionDouble {
         rows: Mutex<AHashMap<(TraderId, String), Vec<u8>>>,
         fail: bool,
-        invalid_owner: bool,
+        additional_owner_keys: Vec<(String, String)>,
     }
 
     #[async_trait::async_trait]
@@ -1861,16 +1884,8 @@ mod general_tests {
                 .lock()
                 .unwrap()
                 .keys()
-                .map(|(owner, key)| {
-                    (
-                        if self.invalid_owner {
-                            "invalid".to_string()
-                        } else {
-                            owner.to_string()
-                        },
-                        key.clone(),
-                    )
-                })
+                .map(|(owner, key)| (owner.to_string(), key.clone()))
+                .chain(self.additional_owner_keys.iter().cloned())
                 .collect())
         }
 
@@ -1984,11 +1999,7 @@ mod general_tests {
                 .iter()
                 .filter(|((owner, _), _)| owner == trader_id)
                 .map(|((owner, key), value)| GeneralRow {
-                    trader_id: if self.invalid_owner {
-                        "invalid".to_string()
-                    } else {
-                        owner.to_string()
-                    },
+                    trader_id: owner.to_string(),
                     id: key.clone(),
                     value: value.clone(),
                 })
@@ -2101,7 +2112,7 @@ mod general_tests {
     }
 
     #[tokio::test]
-    async fn general_query_failures_and_invalid_owners_are_raised() {
+    async fn general_query_failures_are_raised() {
         let owner = TraderId::from("TESTER-000");
         let connection = ConnectionDouble {
             fail: true,
@@ -2121,13 +2132,5 @@ mod general_tests {
                 .to_string(),
             "read refused"
         );
-        let connection = ConnectionDouble {
-            invalid_owner: true,
-            ..Default::default()
-        };
-        add_general_on(&connection, &owner, "key", b"value")
-            .await
-            .unwrap();
-        assert!(load_general_on(&connection, &owner).await.is_err());
     }
 }

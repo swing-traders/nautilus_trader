@@ -309,16 +309,7 @@ cdef class CacheDatabaseAdapter(CacheDatabaseFacade):
         dict[str, bytes]
 
         """
-        cdef dict general = {}
-        cdef object value
-        cdef str key
-
-        for key in self._backing.keys_general(""):
-            value = self._backing.read_general(key)
-            if value is not None:
-                general[key] = value
-
-        return general
+        return self._backing.load_general_documents()
 
     cpdef dict load_currencies(self):
         """

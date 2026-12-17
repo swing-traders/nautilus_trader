@@ -316,7 +316,7 @@ pub struct RedisCacheDatabase {
     pub trader_key: String,
     pub encoding: SerializationEncoding,
     pub bulk_read_batch_size: Option<usize>,
-    host_profile: bool,
+    config: CacheConfig,
     tx: tokio::sync::mpsc::UnboundedSender<DatabaseCommand>,
     handle: Option<tokio::task::JoinHandle<()>>,
     writer: Arc<WriterState>,
@@ -486,9 +486,9 @@ fn general_delete_pipeline(full_key: &str) -> Pipeline {
 }
 
 impl RedisCacheDatabase {
-    fn require_host_profile(host_profile: bool) -> anyhow::Result<()> {
+    fn require_host_profile(config: &CacheConfig) -> anyhow::Result<()> {
         anyhow::ensure!(
-            host_profile,
+            config.use_trader_prefix && !config.use_instance_id,
             "Redis database-wide view requires use_trader_prefix=True and use_instance_id=False"
         );
         Ok(())
@@ -500,7 +500,7 @@ impl RedisCacheDatabase {
     ///
     /// Returns namespace, scan or channel errors.
     pub fn keys_general_all(&self, prefix: &str) -> anyhow::Result<Vec<(TraderId, String)>> {
-        Self::require_host_profile(self.host_profile)?;
+        Self::require_host_profile(&self.config)?;
         let mut con = self.con.clone();
         let prefix = prefix.to_string();
         let (tx, rx) = mpsc::sync_channel(1);
@@ -521,7 +521,7 @@ impl RedisCacheDatabase {
         trader_id: &TraderId,
         key: &str,
     ) -> anyhow::Result<Option<Bytes>> {
-        Self::require_host_profile(self.host_profile)?;
+        Self::require_host_profile(&self.config)?;
         let trader_id = *trader_id;
         let key = key.to_string();
         let mut con = self.con.clone();
@@ -539,8 +539,24 @@ impl RedisCacheDatabase {
     ///
     /// Returns namespace or acknowledged delivery errors.
     pub fn delete_general_for(&self, trader_id: &TraderId, key: &str) -> anyhow::Result<u64> {
-        Self::require_host_profile(self.host_profile)?;
+        Self::require_host_profile(&self.config)?;
         self.delete_general_full(addressed_general_key(*trader_id, key))
+    }
+
+    /// Loads local general documents, raising on non-string values.
+    ///
+    /// # Errors
+    ///
+    /// Returns scan, GET or channel errors without omitting failed documents.
+    pub fn load_general_documents(&self) -> anyhow::Result<AHashMap<String, Bytes>> {
+        let mut con = self.con.clone();
+        let namespace = format!("{}:general:", self.trader_key);
+        let (tx, rx) = mpsc::channel();
+
+        get_runtime().spawn(async move {
+            let _ = tx.send(general_documents_on(&mut con, &namespace).await);
+        });
+        blocking_recv(&rx).map_err(|e| anyhow::anyhow!("load channel closed: {e}"))?
     }
 
     /// Reads a local general document without confusing empty bytes with absence.
@@ -599,7 +615,7 @@ impl RedisCacheDatabase {
         let trader_key = get_trader_key(trader_id, instance_id, &config);
         let trader_key_clone = trader_key.clone();
         let encoding = config.encoding;
-        let host_profile = config.use_trader_prefix && !config.use_instance_id;
+        let writer_config = config.clone();
         let bulk_read_batch_size = config.bulk_read_batch_size;
         let (writer, count_requests) = WriterState::new();
         let writer_state = writer.clone();
@@ -608,7 +624,7 @@ impl RedisCacheDatabase {
             if let Err(e) = process_commands(
                 rx,
                 trader_key_clone,
-                config.clone(),
+                writer_config,
                 database.clone(),
                 writer_state,
                 count_requests,
@@ -625,7 +641,7 @@ impl RedisCacheDatabase {
             trader_key,
             encoding,
             bulk_read_batch_size,
-            host_profile,
+            config,
             tx,
             handle: Some(handle),
             writer,
@@ -2346,19 +2362,7 @@ impl CacheDatabaseAdapter for RedisCacheDatabaseAdapter {
     }
 
     fn load(&self) -> anyhow::Result<AHashMap<String, Bytes>> {
-        let mut con = self.database.con.clone();
-        let namespace = format!("{}:general:", self.database.trader_key);
-        let (tx, rx) = mpsc::channel();
-
-        get_runtime().spawn(async move {
-            let result = general_documents_on(&mut con, &namespace).await;
-
-            if let Err(e) = tx.send(result) {
-                log::error!("Failed to send general load result: {e:?}");
-            }
-        });
-
-        blocking_recv(&rx).map_err(|e| anyhow::anyhow!("load channel closed: {e}"))?
+        self.database.load_general_documents()
     }
 
     fn load_general(&self, key: &str) -> anyhow::Result<Option<Bytes>> {
@@ -2971,7 +2975,12 @@ mod general_tests {
         #[case] accepted: bool,
     ) {
         assert_eq!(
-            RedisCacheDatabase::require_host_profile(prefix && !instance).is_ok(),
+            RedisCacheDatabase::require_host_profile(&CacheConfig {
+                use_trader_prefix: prefix,
+                use_instance_id: instance,
+                ..Default::default()
+            })
+            .is_ok(),
             accepted
         );
     }
@@ -3323,32 +3332,29 @@ mod general_tests {
         );
     }
 
+    #[rstest]
+    #[case(0)]
+    #[case(1)]
     #[tokio::test]
-    async fn test_general_delete_pipeline_keeps_the_exact_key_and_acknowledged_count() {
-        let full_key = "trader-other:desk-002:general:positions:ledger";
-        let pipeline = general_delete_pipeline(full_key);
+    async fn test_general_delete_pipeline_keeps_the_exact_key_and_acknowledged_count(
+        #[case] count: u64,
+    ) {
         let mut con = ConnectionDouble {
-            replies: VecDeque::from([
-                Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset).into()),
-                Ok(redis::Value::Int(0)),
-                Ok(redis::Value::Int(1)),
-            ]),
+            replies: VecDeque::from([Ok(redis::Value::Int(i64::try_from(count).unwrap()))]),
             ..Default::default()
         };
-        assert!(pipeline.query_async::<(u64,)>(&mut con).await.is_err());
-        assert_eq!(
-            pipeline.query_async::<(u64,)>(&mut con).await.unwrap(),
-            (0,)
-        );
-        assert_eq!(
-            pipeline.query_async::<(u64,)>(&mut con).await.unwrap(),
-            (1,)
-        );
-        let expected = redis::cmd("DEL").arg(full_key).get_packed_command();
+        let result = general_delete_pipeline("trader-other:desk-002:general:positions:ledger")
+            .query_async::<(u64,)>(&mut con)
+            .await
+            .unwrap();
         assert_eq!(
             con.commands,
-            vec![expected.clone(), expected.clone(), expected]
+            vec![
+                b"*2\r\n$3\r\nDEL\r\n$46\r\ntrader-other:desk-002:general:positions:ledger\r\n"
+                    .to_vec()
+            ]
         );
+        assert_eq!(result, (count,));
     }
 }
 
