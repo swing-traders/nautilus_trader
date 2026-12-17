@@ -42,6 +42,17 @@ class PostgresBridgeDouble:
     def load(self):
         return self.values.copy()
 
+    def load_general(self, key):
+        return self.values.get(key)
+
+    def delete_general(self, key):
+        deleted = int(key in self.values)
+        self.values.pop(key, None)
+        return deleted
+
+    def keys_general(self, prefix=""):
+        return sorted(key for key in self.values if key.startswith(prefix))
+
 
 def test_postgres_adapter_forwards_owner_and_complete_connection_config(monkeypatch):
     backing = PostgresBridgeDouble()
@@ -85,6 +96,11 @@ def test_postgres_adapter_forwards_owner_and_complete_connection_config(monkeypa
     ]
     database.add("", b"")
     assert database.load() == {"": b""}
+    assert database.load_general("") == b""
+    assert database.load_general("missing") is None
+    assert database.keys_general() == [""]
+    assert database.delete_general("") == 1
+    assert database.delete_general("") == 0
     database.close()
     database.dispose()
     assert backing.closed == 2

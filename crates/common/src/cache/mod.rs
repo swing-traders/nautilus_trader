@@ -1328,6 +1328,15 @@ impl<'a> CacheApi<'a> {
         Ok(value.cloned())
     }
 
+    /// Lists general keys matching a literal prefix.
+    ///
+    /// # Errors
+    ///
+    /// Returns a borrow or backend listing error.
+    pub fn keys(&self, prefix: &str) -> anyhow::Result<Vec<String>> {
+        self.cache.try_borrow()?.keys(prefix)
+    }
+
     /// Returns the price for the `instrument_id` and `price_type` (if found).
     ///
     /// # Panics
@@ -3946,6 +3955,41 @@ impl Cache {
             database.add(key.to_string(), value)?;
         }
         Ok(())
+    }
+
+    /// Deletes a general document, evicting memory only after backend acknowledgement.
+    ///
+    /// # Errors
+    ///
+    /// Returns a backend error without changing memory.
+    pub fn delete(&mut self, key: &str) -> anyhow::Result<u64> {
+        let deleted = match &self.database {
+            Some(database) => database.delete_general(key)?,
+            None => u64::from(self.general.contains_key(key)),
+        };
+        self.general.remove(key);
+        Ok(deleted)
+    }
+
+    /// Lists the sorted unique union of memory and backend general keys.
+    ///
+    /// # Errors
+    ///
+    /// Returns a backend listing error rather than a memory-only result.
+    pub fn keys(&self, prefix: &str) -> anyhow::Result<Vec<String>> {
+        let mut keys = match &self.database {
+            Some(database) => database.keys_general(prefix)?,
+            None => Vec::new(),
+        };
+        keys.extend(
+            self.general
+                .keys()
+                .filter(|key| key.starts_with(prefix))
+                .cloned(),
+        );
+        keys.sort();
+        keys.dedup();
+        Ok(keys)
     }
 
     /// Adds an `OrderBook` to the cache.

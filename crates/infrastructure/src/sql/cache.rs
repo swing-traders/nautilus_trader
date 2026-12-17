@@ -67,6 +67,13 @@ fn blocking_recv<T>(rx: &std::sync::mpsc::Receiver<T>) -> Result<T, std::sync::m
     }
 }
 
+async fn with_response_timeout<T>(
+    timeout: Duration,
+    operation: impl std::future::Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    tokio::time::timeout(timeout, operation).await?
+}
+
 /// Configuration for a Postgres-backed cache database.
 ///
 /// Missing fields are resolved from Postgres environment variables and then built-in defaults.
@@ -209,17 +216,126 @@ mod tests {
         assert_eq!(config.database, None);
     }
 
+    #[tokio::test]
+    async fn test_general_response_timeout_and_query_error_are_raised() {
+        let e = with_response_timeout(
+            Duration::from_millis(1),
+            std::future::pending::<anyhow::Result<u64>>(),
+        )
+        .await
+        .unwrap_err();
+        assert!(e.downcast_ref::<tokio::time::error::Elapsed>().is_some());
+        let result: anyhow::Result<u64> = with_response_timeout(
+            Duration::from_secs(1),
+            std::future::ready(Err(anyhow::anyhow!("query refused"))),
+        )
+        .await;
+        assert_eq!(result.unwrap_err().to_string(), "query refused");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_general_commands_bind_owner_and_preserve_fifo() {
+        let pool = PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/unused")
+            .unwrap();
+        pool.close().await;
+        let owner = TraderId::from("TESTER-000");
+        let observed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let records = observed.clone();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let handle = get_runtime().spawn(async move {
+            let mut values = AHashMap::new();
+
+            while let Some(command) = rx.recv().await {
+                match command {
+                    DatabaseQuery::Add(trader_id, key, value) => {
+                        assert_eq!(trader_id, owner);
+                        records.lock().unwrap().push("add");
+                        values.insert(key, value);
+                    }
+                    DatabaseQuery::DeleteGeneral {
+                        trader_id,
+                        key,
+                        reply,
+                    } => {
+                        assert_eq!(trader_id, owner);
+                        records.lock().unwrap().push("delete");
+                        reply
+                            .send(Ok(u64::from(values.remove(&key).is_some())))
+                            .unwrap();
+                    }
+                    DatabaseQuery::Close => {
+                        records.lock().unwrap().push("close");
+                        break;
+                    }
+                    _ => panic!("unexpected command in general connection double"),
+                }
+            }
+        });
+        let mut database = PostgresCacheDatabase {
+            trader_id: owner,
+            pool,
+            tx,
+            handle: Some(handle),
+            response_timeout: Duration::from_secs(1),
+        };
+        database.add("document".to_string(), Bytes::new()).unwrap();
+        assert_eq!(database.delete_general("document").unwrap(), 1);
+        database
+            .add("document".to_string(), Bytes::from_static(b"later"))
+            .unwrap();
+        assert_eq!(database.delete_general("document").unwrap(), 1);
+        assert_eq!(database.delete_general("document").unwrap(), 0);
+        database.close().unwrap();
+        assert_eq!(
+            *observed.lock().unwrap(),
+            vec!["add", "delete", "add", "delete", "delete", "close"]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_general_database_failures_propagate_through_reader_and_writer() {
+        let pool = PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/unused")
+            .unwrap();
+        pool.close().await;
+        let timeout = Duration::from_secs(1);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let handle = get_runtime().spawn(PostgresCacheDatabase::process_commands(
+            rx,
+            pool.clone(),
+            timeout,
+        ));
+        let mut database = PostgresCacheDatabase {
+            trader_id: TraderId::from("TESTER-000"),
+            pool,
+            tx,
+            handle: Some(handle),
+            response_timeout: timeout,
+        };
+        assert!(database.load().is_err());
+        assert!(database.load_general("document").is_err());
+        assert!(database.keys_general("").is_err());
+        let e = database.delete_general("document").unwrap_err();
+        assert!(matches!(
+            e.downcast_ref::<sqlx::Error>(),
+            Some(sqlx::Error::PoolClosed)
+        ));
+        database.close().unwrap();
+    }
+
     #[rstest]
     fn test_postgres_retry_backoff_is_bounded_and_saturating() {
         let config = PostgresCacheConfig::default();
         assert_eq!(config.retry_delay(0), Duration::from_millis(2));
         assert_eq!(config.retry_delay(1), Duration::from_millis(4));
-        assert_eq!(config.retry_delay(u32::MAX), Duration::from_millis(1000));
+        assert_eq!(config.retry_delay(u32::MAX), Duration::from_secs(1));
         let config = PostgresCacheConfig {
             factor: u64::MAX,
             ..config
         };
-        assert_eq!(config.retry_delay(0), Duration::from_millis(1000));
+        assert_eq!(config.retry_delay(0), Duration::from_secs(1));
     }
 
     #[tokio::test]
@@ -333,6 +449,10 @@ impl CacheDatabaseFactory for PostgresCacheConfig {
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.core.nautilus_pyo3.infrastructure")
 )]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.infrastructure")
+)]
 pub struct PostgresCacheDatabase {
     pub trader_id: TraderId,
     pub pool: PgPool,
@@ -349,6 +469,11 @@ pub struct PostgresCacheDatabase {
 pub enum DatabaseQuery {
     Close,
     Add(TraderId, String, Vec<u8>),
+    DeleteGeneral {
+        trader_id: TraderId,
+        key: String,
+        reply: std::sync::mpsc::SyncSender<anyhow::Result<u64>>,
+    },
     AddCurrency(Currency),
     AddInstrument(InstrumentAny),
     AddOrder(OrderInitialized, Option<ClientId>),
@@ -561,6 +686,53 @@ pub async fn get_pg_cache_database(trader_id: TraderId) -> anyhow::Result<Postgr
 
 #[async_trait::async_trait]
 impl CacheDatabaseAdapter for PostgresCacheDatabase {
+    fn load_general(&self, key: &str) -> anyhow::Result<Option<Bytes>> {
+        let pool = self.pool.clone();
+        let trader_id = self.trader_id;
+        let key = key.to_string();
+        let timeout = self.response_timeout;
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+
+        get_runtime().spawn(async move {
+            let result = with_response_timeout(
+                timeout,
+                DatabaseQueries::load_general(&pool, &trader_id, &key),
+            )
+            .await
+            .map(|value| value.map(Bytes::from));
+            let _ = tx.send(result);
+        });
+        blocking_recv(&rx)?
+    }
+
+    fn delete_general(&self, key: &str) -> anyhow::Result<u64> {
+        let (reply, rx) = std::sync::mpsc::sync_channel(1);
+        self.tx.send(DatabaseQuery::DeleteGeneral {
+            trader_id: self.trader_id,
+            key: key.to_string(),
+            reply,
+        })?;
+        blocking_recv(&rx)?
+    }
+
+    fn keys_general(&self, prefix: &str) -> anyhow::Result<Vec<String>> {
+        let pool = self.pool.clone();
+        let trader_id = self.trader_id;
+        let prefix = prefix.to_string();
+        let timeout = self.response_timeout;
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+
+        get_runtime().spawn(async move {
+            let result = with_response_timeout(
+                timeout,
+                DatabaseQueries::keys_general(&pool, &trader_id, &prefix),
+            )
+            .await;
+            let _ = tx.send(result);
+        });
+        blocking_recv(&rx)?
+    }
+
     fn close(&mut self) -> anyhow::Result<()> {
         let Some(handle) = self.handle.take() else {
             return Ok(());
@@ -572,6 +744,7 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
             .send(DatabaseQuery::Close)
             .map_err(anyhow::Error::from);
         log_task_awaiting("cache-write");
+
         get_runtime().spawn(async move {
             let result = handle.await.map_err(anyhow::Error::from).and(sent);
             pool.close().await;
@@ -635,10 +808,8 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
 
         get_runtime().spawn(async move {
             let result =
-                tokio::time::timeout(response_timeout, DatabaseQueries::load(&pool, &trader_id))
+                with_response_timeout(response_timeout, DatabaseQueries::load(&pool, &trader_id))
                     .await
-                    .map_err(anyhow::Error::from)
-                    .and_then(std::convert::identity)
                     .map(|items| {
                         items
                             .into_iter()
@@ -1393,9 +1564,22 @@ async fn drain_buffer(
     response_timeout: Duration,
 ) {
     for cmd in buffer.drain(..) {
-        let result: anyhow::Result<()> = tokio::time::timeout(response_timeout, async {
+        let delete_reply = match &cmd {
+            DatabaseQuery::DeleteGeneral { reply, .. } => Some(reply.clone()),
+            _ => None,
+        };
+        let result: anyhow::Result<()> = with_response_timeout(response_timeout, async {
             match cmd {
                 DatabaseQuery::Close => Ok(()),
+                DatabaseQuery::DeleteGeneral {
+                    trader_id,
+                    key,
+                    reply,
+                } => {
+                    let result = DatabaseQueries::delete_general(pool, &trader_id, &key).await;
+                    let _ = reply.send(result);
+                    Ok(())
+                }
                 DatabaseQuery::Add(trader_id, key, value) => {
                     DatabaseQueries::add(pool, &trader_id, key, value).await
                 }
@@ -1544,12 +1728,14 @@ async fn drain_buffer(
                 }
             }
         })
-        .await
-        .map_err(anyhow::Error::from)
-        .and_then(std::convert::identity);
+        .await;
 
         if let Err(e) = result {
-            log::error!("Error on query: {e:?}");
+            if let Some(reply) = delete_reply {
+                let _ = reply.send(Err(e));
+            } else {
+                log::error!("Error on query: {e:?}");
+            }
         }
     }
 }

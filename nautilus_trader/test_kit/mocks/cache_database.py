@@ -55,6 +55,34 @@ class MockCacheDatabase(CacheDatabaseFacade):
         self._index_order_position: dict[ClientOrderId, PositionId] = {}
         self._index_order_client: dict[ClientOrderId, ClientId] = {}
 
+    def close(self) -> None:
+        pass
+
+    def add(self, key: str, value: bytes) -> None:
+        if not isinstance(key, str):
+            raise TypeError("general key must be a string")
+
+        if not isinstance(value, bytes):
+            raise TypeError("general value must be bytes")
+        self.general[key] = value
+
+    def load_general(self, key: str) -> bytes | None:
+        if not isinstance(key, str):
+            raise TypeError("general key must be a string")
+        return self.general.get(key)
+
+    def delete_general(self, key: str) -> int:
+        if not isinstance(key, str):
+            raise TypeError("general key must be a string")
+        deleted = int(key in self.general)
+        self.general.pop(key, None)
+        return deleted
+
+    def keys_general(self, prefix: str = "") -> list[str]:
+        if not isinstance(prefix, str):
+            raise TypeError("general prefix must be a string")
+        return sorted(key for key in self.general if key.startswith(prefix))
+
     def flush(self) -> None:
         self.general.clear()
         self.currencies.clear()

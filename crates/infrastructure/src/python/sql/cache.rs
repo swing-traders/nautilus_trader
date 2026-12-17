@@ -28,7 +28,7 @@ use nautilus_model::{
     },
     types::Currency,
 };
-use pyo3::{IntoPyObjectExt, prelude::*};
+use pyo3::{IntoPyObjectExt, prelude::*, types::PyBytes};
 
 use crate::sql::{
     cache::{PostgresCacheConfig, PostgresCacheDatabase},
@@ -36,6 +36,7 @@ use crate::sql::{
 };
 
 #[pymethods]
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
 impl PostgresCacheDatabase {
     /// Connects to the Postgres cache database using the provided connection parameters.
     ///
@@ -44,7 +45,11 @@ impl PostgresCacheDatabase {
     /// Returns an error if establishing the database connection fails.
     #[staticmethod]
     #[pyo3(name = "connect")]
-    fn py_connect(py: Python<'_>, trader_id: TraderId, config_json: &[u8]) -> PyResult<Self> {
+    fn py_connect(
+        py: Python<'_>,
+        trader_id: TraderId,
+        #[gen_stub(override_type(type_repr = "bytes"))] config_json: &[u8],
+    ) -> PyResult<Self> {
         let config: PostgresCacheConfig =
             serde_json::from_slice(config_json).map_err(to_pyruntime_err)?;
         let result = py.detach(|| get_runtime().block_on(Self::connect(trader_id, config)));
@@ -62,6 +67,7 @@ impl PostgresCacheDatabase {
     }
 
     #[pyo3(name = "load")]
+    #[gen_stub(override_return_type(type_repr = "dict[str, bytes]"))]
     fn py_load(&self, py: Python<'_>) -> PyResult<std::collections::HashMap<String, Vec<u8>>> {
         py.detach(|| self.load())
             .map(|m| {
@@ -77,6 +83,23 @@ impl PostgresCacheDatabase {
         let result = get_runtime()
             .block_on(async { DatabaseQueries::load_currency(&self.pool, code).await });
         result.map_err(to_pyruntime_err)
+    }
+
+    #[pyo3(name = "load_general")]
+    fn py_load_general(&self, py: Python<'_>, key: &str) -> PyResult<Option<Py<PyBytes>>> {
+        py.detach(|| self.load_general(key))
+            .map(|value| value.map(|value| PyBytes::new(py, &value).unbind()))
+            .map_err(to_pyruntime_err)
+    }
+
+    #[pyo3(name = "delete_general")]
+    fn py_delete_general(&self, py: Python<'_>, key: &str) -> PyResult<u64> {
+        py.detach(|| self.delete_general(key).map_err(to_pyruntime_err))
+    }
+
+    #[pyo3(name = "keys_general", signature = (prefix=""))]
+    fn py_keys_general(&self, py: Python<'_>, prefix: &str) -> PyResult<Vec<String>> {
+        py.detach(|| self.keys_general(prefix).map_err(to_pyruntime_err))
     }
 
     #[pyo3(name = "load_currencies")]

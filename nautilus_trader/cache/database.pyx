@@ -231,7 +231,7 @@ cdef class CacheDatabaseAdapter(CacheDatabaseFacade):
         The adapter adds its namespace and general collection exactly once.
         Empty values remain b""; wrong Redis types and connection failures raise.
         """
-        Condition.valid_string(key, "key")
+        Condition.not_none(key, "key")
         return self._backing.read_general(key)
 
     cpdef int delete_general(self, str key) except -1:
@@ -242,8 +242,12 @@ cdef class CacheDatabaseAdapter(CacheDatabaseFacade):
         A retried DEL may acknowledge zero after an unanswered DEL removed the key.
         Terminal delivery failures raise.
         """
-        Condition.valid_string(key, "key")
+        Condition.not_none(key, "key")
         return self._backing.delete_general(key)
+
+    cpdef list keys_general(self, str prefix=""):
+        Condition.not_none(prefix, "prefix")
+        return self._backing.keys_general(prefix)
 
     cpdef dict load_all(self):
         """
@@ -284,7 +288,7 @@ cdef class CacheDatabaseAdapter(CacheDatabaseFacade):
 
     cpdef dict load(self):
         """
-        Load all general objects from the database using bulk loading for efficiency.
+        Load all local general documents with strict single-document reads.
 
         Returns
         -------
@@ -292,28 +296,13 @@ cdef class CacheDatabaseAdapter(CacheDatabaseFacade):
 
         """
         cdef dict general = {}
-        cdef list general_keys = self._backing.keys(f"{_GENERAL}:*")
-
-        if not general_keys:
-            return general
-
-        # Use bulk loading for efficiency
-        cdef list bulk_results = self._backing.read_bulk(general_keys)
-
-        cdef bytes value_bytes
+        cdef object value
         cdef str key
-        cdef str clean_key
-        cdef int idx
 
-        for idx in range(len(general_keys)):
-            key = general_keys[idx]
-            # Extract the clean key (remove trader_key prefix and general prefix)
-            clean_key = key.split(':', maxsplit=1)[1]  # Remove trader_key prefix
-            clean_key = clean_key.split(':', maxsplit=1)[1]  # Remove general prefix
-
-            if idx < len(bulk_results) and bulk_results[idx] is not None:
-                value_bytes = bulk_results[idx]
-                general[clean_key] = value_bytes
+        for key in self._backing.keys_general(""):
+            value = self._backing.read_general(key)
+            if value is not None:
+                general[key] = value
 
         return general
 

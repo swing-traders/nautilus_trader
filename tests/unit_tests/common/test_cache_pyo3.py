@@ -47,6 +47,31 @@ class TestCachePyo3General:
         cache.reset()
         assert cache.get("test_key") is None
 
+    def test_delete_present_and_absent(self, cache):
+        cache.add("document", b"value")
+        assert cache.delete("document") == 1
+        assert cache.get("document") is None
+        assert cache.delete("document") == 0
+
+    def test_keys_sorted_unique_and_literal(self, cache):
+        for key in ["z", "a*", "ab", "A"]:
+            cache.add(key, b"value")
+
+        assert cache.keys() == ["A", "a*", "ab", "z"]
+        assert cache.keys("a*") == ["a*"]
+        keys = cache.keys()
+        keys.append("caller-owned")
+        assert cache.keys() == ["A", "a*", "ab", "z"]
+
+    def test_delete_and_listing_accept_unusual_absent_keys(self, cache):
+        for key in ["", "\u00e9:key"]:
+            assert cache.delete(key) == 0
+            assert cache.keys(key) == []
+
+    def test_add_empty_bytes_keeps_existing_restriction(self, cache):
+        with pytest.raises(ValueError):
+            cache.add("document", b"")
+
     def test_purge_closed_orders_empty_is_noop(self, cache):
         cache.purge_closed_orders(ts_now=0)
         assert cache.client_order_ids_closed() == []

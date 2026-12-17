@@ -34,7 +34,7 @@ use nautilus_model::{
     events::{OrderEventAny, OrderSnapshot, position::snapshot::PositionSnapshot},
     identifiers::{
         AccountId, ClientId, ClientOrderId, ComponentId, InstrumentId, PositionId, StrategyId,
-        VenueOrderId,
+        TraderId, VenueOrderId,
     },
     instruments::{InstrumentAny, SyntheticInstrument},
     orderbook::OrderBook,
@@ -50,6 +50,7 @@ use ustr::Ustr;
 )]
 #[derive(Debug, Default)]
 struct TestCacheDatabaseState {
+    general: AHashMap<(TraderId, String), Bytes>,
     actors: AHashMap<ComponentId, AHashMap<String, Bytes>>,
     strategies: AHashMap<StrategyId, AHashMap<String, Bytes>>,
     events: Vec<String>,
@@ -164,6 +165,46 @@ pub struct TestCacheDatabase {
 
 #[async_trait::async_trait]
 impl CacheDatabaseAdapter for TestCacheDatabase {
+    fn load_general(&self, key: &str) -> anyhow::Result<Option<Bytes>> {
+        Ok(self
+            .control
+            .state
+            .lock()
+            .unwrap()
+            .general
+            .get(&(TraderId::from("TESTER-000"), key.to_string()))
+            .cloned())
+    }
+
+    fn delete_general(&self, key: &str) -> anyhow::Result<u64> {
+        Ok(u64::from(
+            self.control
+                .state
+                .lock()
+                .unwrap()
+                .general
+                .remove(&(TraderId::from("TESTER-000"), key.to_string()))
+                .is_some(),
+        ))
+    }
+
+    fn keys_general(&self, prefix: &str) -> anyhow::Result<Vec<String>> {
+        let mut keys = self
+            .control
+            .state
+            .lock()
+            .unwrap()
+            .general
+            .keys()
+            .filter(|(owner, key)| {
+                *owner == TraderId::from("TESTER-000") && key.starts_with(prefix)
+            })
+            .map(|(_, key)| key.clone())
+            .collect::<Vec<_>>();
+        keys.sort();
+        Ok(keys)
+    }
+
     fn close(&mut self) -> anyhow::Result<()> {
         self.control.record("database.close");
         Ok(())
@@ -178,7 +219,16 @@ impl CacheDatabaseAdapter for TestCacheDatabase {
     }
 
     fn load(&self) -> anyhow::Result<AHashMap<String, Bytes>> {
-        Ok(AHashMap::new())
+        Ok(self
+            .control
+            .state
+            .lock()
+            .unwrap()
+            .general
+            .iter()
+            .filter(|((owner, _), _)| *owner == TraderId::from("TESTER-000"))
+            .map(|((_, key), value)| (key.clone(), value.clone()))
+            .collect())
     }
 
     async fn load_currencies(&self) -> anyhow::Result<AHashMap<Ustr, Currency>> {
@@ -309,7 +359,13 @@ impl CacheDatabaseAdapter for TestCacheDatabase {
         Ok(Vec::new())
     }
 
-    fn add(&self, _key: String, _value: Bytes) -> anyhow::Result<()> {
+    fn add(&self, key: String, value: Bytes) -> anyhow::Result<()> {
+        self.control
+            .state
+            .lock()
+            .unwrap()
+            .general
+            .insert((TraderId::from("TESTER-000"), key), value);
         Ok(())
     }
 
@@ -490,4 +546,26 @@ fn encode_state(state: &IndexMap<String, Vec<u8>>) -> AHashMap<String, Bytes> {
         .iter()
         .map(|(key, value)| (key.clone(), Bytes::copy_from_slice(value)))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+
+    #[rstest]
+    fn test_lifecycle_database_general_contract() {
+        let (database, _) = TestCacheDatabaseControl::create();
+        assert_eq!(database.load_general("").unwrap(), None);
+        database.add(String::new(), Bytes::new()).unwrap();
+        assert_eq!(database.load_general("").unwrap(), Some(Bytes::new()));
+        assert_eq!(database.keys_general("").unwrap(), vec![""]);
+        assert_eq!(
+            database.load().unwrap(),
+            AHashMap::from([(String::new(), Bytes::new())])
+        );
+        assert_eq!(database.delete_general("").unwrap(), 1);
+        assert_eq!(database.delete_general("").unwrap(), 0);
+    }
 }

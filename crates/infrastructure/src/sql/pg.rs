@@ -616,6 +616,7 @@ fn validate_legacy_general_shape(
             "text".to_string(),
             "NO".to_string(),
         ));
+
         if columns.len() == owned.len()
             && owned.iter().all(|column| columns.contains(column))
             && key == ["trader_id", "id"]

@@ -103,6 +103,27 @@ pub trait CacheDatabaseAdapter {
     /// Returns an error if the load operation fails.
     fn load(&self) -> anyhow::Result<AHashMap<String, Bytes>>;
 
+    /// Reads one general document, preserving absence and empty bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns a backend read error.
+    fn load_general(&self, key: &str) -> anyhow::Result<Option<Bytes>>;
+
+    /// Deletes one general document after earlier queued writes.
+    ///
+    /// # Errors
+    ///
+    /// Returns a delivery or database error before acknowledging deletion.
+    fn delete_general(&self, key: &str) -> anyhow::Result<u64>;
+
+    /// Lists sorted unique local general keys matching a literal prefix.
+    ///
+    /// # Errors
+    ///
+    /// Returns a backend listing error.
+    fn keys_general(&self, prefix: &str) -> anyhow::Result<Vec<String>>;
+
     /// Loads all currencies from the cache.
     ///
     /// # Errors

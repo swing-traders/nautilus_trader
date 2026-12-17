@@ -40,6 +40,7 @@ use crate::redis::{
 };
 
 #[pymethods]
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
 impl RedisCacheDatabase {
     /// Creates a new `RedisCacheDatabase` instance for the given `trader_id`, `instance_id`, and `config`.
     ///
@@ -54,8 +55,8 @@ impl RedisCacheDatabase {
     fn py_new(
         trader_id: TraderId,
         instance_id: UUID4,
-        config_json: &[u8],
-        database_config_json: Option<&[u8]>,
+        #[gen_stub(override_type(type_repr = "bytes"))] config_json: &[u8],
+        #[gen_stub(override_type(type_repr = "bytes | None"))] database_config_json: Option<&[u8]>,
     ) -> PyResult<Self> {
         let (config, database) = parse_inputs(config_json, database_config_json)?;
         let result = get_runtime()
@@ -84,6 +85,11 @@ impl RedisCacheDatabase {
         result.map_err(to_pyruntime_err)
     }
 
+    /// Scans full database keys using an unprefixed pattern.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the Redis scan fails.
     #[pyo3(name = "keys_all")]
     fn py_keys_all(&mut self, pattern: &str) -> PyResult<Vec<String>> {
         get_runtime()
@@ -91,17 +97,38 @@ impl RedisCacheDatabase {
             .map_err(to_pyruntime_err)
     }
 
+    /// Reads one local general key, preserving the difference between absent and empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if GET fails, including a non-string value.
     #[pyo3(name = "read_general")]
-    fn py_read_general(&mut self, py: Python<'_>, key: &str) -> PyResult<Option<Py<PyBytes>>> {
-        get_runtime()
-            .block_on(self.read_general(key))
+    fn py_read_general(&self, py: Python<'_>, key: &str) -> PyResult<Option<Py<PyBytes>>> {
+        py.detach(|| self.load_general(key))
             .map(|value| value.map(|value| PyBytes::new(py, &value).unbind()))
             .map_err(to_pyruntime_err)
     }
 
+    /// Deletes one local general key in writer order, returning the acknowledged DEL count.
+    ///
+    /// A retried DEL can acknowledge zero after an earlier unanswered DEL removed the key.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if delivery fails terminally or either command channel is closed.
     #[pyo3(name = "delete_general")]
     fn py_delete_general(&self, py: Python<'_>, key: &str) -> PyResult<u64> {
         py.detach(|| self.delete_general(key).map_err(to_pyruntime_err))
+    }
+
+    /// Lists sorted unique local general keys using a literal prefix.
+    ///
+    /// # Errors
+    ///
+    /// Returns Redis scan and channel errors.
+    #[pyo3(name = "keys_general", signature = (prefix=""))]
+    fn py_keys_general(&self, py: Python<'_>, prefix: &str) -> PyResult<Vec<String>> {
+        py.detach(|| self.keys_general(prefix).map_err(to_pyruntime_err))
     }
 
     #[pyo3(name = "load_all")]

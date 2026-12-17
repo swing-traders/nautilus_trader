@@ -54,6 +54,8 @@ cdef class CacheFacade:
 
     cpdef bytes get(self, str key)
     cpdef void add(self, str key, bytes value)
+    cpdef int delete(self, str key) except -1
+    cpdef list keys(self, str prefix=*)
 
 # -- DATA QUERIES ---------------------------------------------------------------------------------
 

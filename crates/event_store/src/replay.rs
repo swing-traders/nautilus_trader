@@ -2099,6 +2099,7 @@ mod tests {
         cache_mutation("dispose", CacheMutationRecoveryClass::SnapshotOwned, &[]),
         cache_mutation("flush_db", CacheMutationRecoveryClass::SnapshotOwned, &[]),
         cache_mutation("add", CacheMutationRecoveryClass::SnapshotOwned, &[]),
+        cache_mutation("delete", CacheMutationRecoveryClass::SnapshotOwned, &[]),
         cache_mutation(
             "add_order_book",
             CacheMutationRecoveryClass::ForensicOnly,

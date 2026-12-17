@@ -18,7 +18,7 @@
 use std::{cell::RefCell, rc::Rc};
 
 use bytes::Bytes;
-use nautilus_core::python::to_pyvalue_err;
+use nautilus_core::python::{to_pyruntime_err, to_pyvalue_err};
 #[cfg(feature = "defi")]
 use nautilus_model::defi::{Pool, PoolProfiler};
 use nautilus_model::{
@@ -149,6 +149,24 @@ impl PyCache {
             .borrow_mut()
             .add(key, Bytes::from(value))
             .map_err(to_pyvalue_err)
+    }
+
+    #[pyo3(name = "delete")]
+    fn py_delete_general(&mut self, key: &str) -> PyResult<u64> {
+        self.0
+            .try_borrow_mut()
+            .map_err(to_pyruntime_err)?
+            .delete(key)
+            .map_err(to_pyruntime_err)
+    }
+
+    #[pyo3(name = "keys", signature = (prefix=""))]
+    fn py_keys_general(&self, prefix: &str) -> PyResult<Vec<String>> {
+        self.0
+            .try_borrow()
+            .map_err(to_pyruntime_err)?
+            .keys(prefix)
+            .map_err(to_pyruntime_err)
     }
 
     #[pyo3(name = "quote", signature = (instrument_id, index=0))]
@@ -2728,6 +2746,16 @@ impl Cache {
     #[pyo3(name = "add")]
     fn py_add_general(&mut self, key: &str, value: Vec<u8>) -> PyResult<()> {
         self.add(key, Bytes::from(value)).map_err(to_pyvalue_err)
+    }
+
+    #[pyo3(name = "delete")]
+    fn py_delete_general(&mut self, key: &str) -> PyResult<u64> {
+        self.delete(key).map_err(to_pyruntime_err)
+    }
+
+    #[pyo3(name = "keys", signature = (prefix=""))]
+    fn py_keys_general(&self, prefix: &str) -> PyResult<Vec<String>> {
+        self.keys(prefix).map_err(to_pyruntime_err)
     }
 
     /// Returns the price for the `instrument_id` and `price_type` (if found).

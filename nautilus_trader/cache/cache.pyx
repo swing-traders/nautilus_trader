@@ -1713,6 +1713,28 @@ cdef class Cache(CacheFacade):
         if self._database is not None:
             self._database.add(key, value)
 
+    cpdef int delete(self, str key) except -1:
+        """Delete a general document, keeping memory intact on backend failure."""
+        Condition.not_none(key, "key")
+        cdef int deleted
+        if self._database is not None:
+            deleted = self._database.delete_general(key)
+        else:
+            deleted = int(key in self._general)
+        self._general.pop(key, None)
+        return deleted
+
+    cpdef list keys(self, str prefix=""):
+        """List the sorted unique union of memory and backend general keys."""
+        Condition.not_none(prefix, "prefix")
+        cdef set keys
+        if self._database is not None:
+            keys = set(self._database.keys_general(prefix))
+        else:
+            keys = set()
+        keys.update([key for key in self._general if key.startswith(prefix)])
+        return sorted(keys)
+
     cpdef void add_order_book(self, OrderBook order_book):
         """
         Add the given order book to the cache.

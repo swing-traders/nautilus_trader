@@ -99,6 +99,10 @@ cdef class CacheDatabaseFacade:
         """Abstract method (implement in subclass)."""
         raise NotImplementedError("method `load` must be implemented in the subclass")  # pragma: no cover
 
+    cpdef list keys_general(self, str prefix=""):
+        """Abstract method (implement in subclass)."""
+        raise NotImplementedError("method `keys_general` must be implemented in the subclass")
+
     cpdef dict load_currencies(self):
         """Abstract method (implement in subclass)."""
         raise NotImplementedError("method `load_currencies` must be implemented in the subclass")  # pragma: no cover

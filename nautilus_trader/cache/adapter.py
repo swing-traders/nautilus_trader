@@ -108,6 +108,15 @@ class CachePostgresAdapter(CacheDatabaseFacade):
         data = self._backing.load()
         return {key: bytes(value) for key, value in data.items()}
 
+    def load_general(self, key: str) -> bytes | None:
+        return self._backing.load_general(key)
+
+    def delete_general(self, key: str) -> int:
+        return self._backing.delete_general(key)
+
+    def keys_general(self, prefix: str = "") -> list[str]:
+        return self._backing.keys_general(prefix)
+
     def load_currencies(self) -> dict[str, Currency]:
         currencies = self._backing.load_currencies()
         return {currency.code: transform_currency_from_pyo3(currency) for currency in currencies}

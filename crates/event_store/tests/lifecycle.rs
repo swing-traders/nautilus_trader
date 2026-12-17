@@ -1206,23 +1206,23 @@ fn kernel_start_db_load_error_leaves_run_unopened() {
 }
 
 struct StubCacheDatabase {
-    general: AHashMap<String, Bytes>,
+    general: std::sync::Mutex<AHashMap<(TraderId, String), Bytes>>,
     load_error: Option<String>,
 }
 
 impl StubCacheDatabase {
     fn with_blob(blob_ref: String, blob: Bytes) -> Self {
         let mut general = AHashMap::new();
-        general.insert(blob_ref, blob);
+        general.insert((TraderId::from("TESTER-000"), blob_ref), blob);
         Self {
-            general,
+            general: std::sync::Mutex::new(general),
             load_error: None,
         }
     }
 
     fn failing_load(message: &str) -> Self {
         Self {
-            general: AHashMap::new(),
+            general: std::sync::Mutex::default(),
             load_error: Some(message.to_string()),
         }
     }
@@ -1230,6 +1230,40 @@ impl StubCacheDatabase {
 
 #[async_trait::async_trait]
 impl CacheDatabaseAdapter for StubCacheDatabase {
+    fn load_general(&self, key: &str) -> anyhow::Result<Option<Bytes>> {
+        Ok(self
+            .general
+            .lock()
+            .unwrap()
+            .get(&(TraderId::from("TESTER-000"), key.to_string()))
+            .cloned())
+    }
+
+    fn delete_general(&self, key: &str) -> anyhow::Result<u64> {
+        Ok(u64::from(
+            self.general
+                .lock()
+                .unwrap()
+                .remove(&(TraderId::from("TESTER-000"), key.to_string()))
+                .is_some(),
+        ))
+    }
+
+    fn keys_general(&self, prefix: &str) -> anyhow::Result<Vec<String>> {
+        let mut keys = self
+            .general
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|(owner, key)| {
+                *owner == TraderId::from("TESTER-000") && key.starts_with(prefix)
+            })
+            .map(|(_, key)| key.clone())
+            .collect::<Vec<_>>();
+        keys.sort();
+        Ok(keys)
+    }
+
     fn close(&mut self) -> anyhow::Result<()> {
         Ok(())
     }
@@ -1246,7 +1280,14 @@ impl CacheDatabaseAdapter for StubCacheDatabase {
         if let Some(message) = &self.load_error {
             anyhow::bail!("{message}");
         }
-        Ok(self.general.clone())
+        Ok(self
+            .general
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|((owner, _), _)| *owner == TraderId::from("TESTER-000"))
+            .map(|((_, key), value)| (key.clone(), value.clone()))
+            .collect())
     }
 
     async fn load_currencies(&self) -> anyhow::Result<AHashMap<Ustr, Currency>> {
@@ -1363,7 +1404,11 @@ impl CacheDatabaseAdapter for StubCacheDatabase {
         Ok(Vec::new())
     }
 
-    fn add(&self, _key: String, _value: Bytes) -> anyhow::Result<()> {
+    fn add(&self, key: String, value: Bytes) -> anyhow::Result<()> {
+        self.general
+            .lock()
+            .unwrap()
+            .insert((TraderId::from("TESTER-000"), key), value);
         Ok(())
     }
 

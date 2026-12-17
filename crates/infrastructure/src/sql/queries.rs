@@ -63,10 +63,58 @@ trait GeneralConnection {
         statement: &str,
         trader_id: &TraderId,
     ) -> anyhow::Result<Vec<GeneralRow>>;
+    async fn value(
+        &self,
+        statement: &str,
+        trader_id: &TraderId,
+        key: &str,
+    ) -> anyhow::Result<Option<Vec<u8>>>;
+    async fn delete(&self, statement: &str, trader_id: &TraderId, key: &str)
+    -> anyhow::Result<u64>;
+    async fn key_names(&self, statement: &str, trader_id: &TraderId)
+    -> anyhow::Result<Vec<String>>;
 }
 
 #[async_trait::async_trait]
 impl GeneralConnection for PgPool {
+    async fn value(
+        &self,
+        statement: &str,
+        trader_id: &TraderId,
+        key: &str,
+    ) -> anyhow::Result<Option<Vec<u8>>> {
+        Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(statement))
+            .bind(trader_id.as_str())
+            .bind(key)
+            .fetch_optional(self)
+            .await?)
+    }
+
+    async fn delete(
+        &self,
+        statement: &str,
+        trader_id: &TraderId,
+        key: &str,
+    ) -> anyhow::Result<u64> {
+        Ok(sqlx::query(sqlx::AssertSqlSafe(statement))
+            .bind(trader_id.as_str())
+            .bind(key)
+            .execute(self)
+            .await?
+            .rows_affected())
+    }
+
+    async fn key_names(
+        &self,
+        statement: &str,
+        trader_id: &TraderId,
+    ) -> anyhow::Result<Vec<String>> {
+        Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(statement))
+            .bind(trader_id.as_str())
+            .fetch_all(self)
+            .await?)
+    }
+
     async fn upsert(
         &self,
         statement: &str,
@@ -128,127 +176,49 @@ async fn load_general_on(
     Ok(documents)
 }
 
-#[cfg(test)]
-mod general_tests {
-    use std::sync::Mutex;
+async fn load_one_general_on(
+    connection: &impl GeneralConnection,
+    trader_id: &TraderId,
+    key: &str,
+) -> anyhow::Result<Option<Vec<u8>>> {
+    connection
+        .value(
+            "SELECT value FROM public.general WHERE trader_id=$1 AND id=$2",
+            trader_id,
+            key,
+        )
+        .await
+}
 
-    use super::*;
+async fn delete_general_on(
+    connection: &impl GeneralConnection,
+    trader_id: &TraderId,
+    key: &str,
+) -> anyhow::Result<u64> {
+    connection
+        .delete(
+            "DELETE FROM public.general WHERE trader_id=$1 AND id=$2",
+            trader_id,
+            key,
+        )
+        .await
+}
 
-    #[derive(Default)]
-    struct ConnectionDouble {
-        rows: Mutex<AHashMap<(TraderId, String), Vec<u8>>>,
-        fail: bool,
-        invalid_owner: bool,
-    }
-
-    #[async_trait::async_trait]
-    impl GeneralConnection for ConnectionDouble {
-        async fn upsert(
-            &self,
-            statement: &str,
-            trader_id: &TraderId,
-            key: &str,
-            value: &[u8],
-        ) -> anyhow::Result<()> {
-            assert_eq!(
-                statement,
-                "INSERT INTO public.general(trader_id,id,value) VALUES($1,$2,$3) ON CONFLICT(trader_id,id) DO UPDATE SET value=EXCLUDED.value"
-            );
-
-            if self.fail {
-                anyhow::bail!("write refused");
-            }
-            self.rows
-                .lock()
-                .unwrap()
-                .insert((*trader_id, key.to_string()), value.to_vec());
-            Ok(())
-        }
-
-        async fn documents(
-            &self,
-            statement: &str,
-            trader_id: &TraderId,
-        ) -> anyhow::Result<Vec<GeneralRow>> {
-            assert_eq!(
-                statement,
-                "SELECT trader_id,id,value FROM public.general WHERE trader_id=$1"
-            );
-
-            if self.fail {
-                anyhow::bail!("read refused");
-            }
-            Ok(self
-                .rows
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|((owner, _), _)| owner == trader_id)
-                .map(|((owner, key), value)| GeneralRow {
-                    trader_id: if self.invalid_owner {
-                        "invalid".to_string()
-                    } else {
-                        owner.to_string()
-                    },
-                    id: key.clone(),
-                    value: value.clone(),
-                })
-                .collect())
-        }
-    }
-
-    #[tokio::test]
-    async fn scoped_general_queries_bind_owner_and_upsert_only_that_owner() {
-        let connection = ConnectionDouble::default();
-        let first = TraderId::from("FIRST-001");
-        let second = TraderId::from("SECOND-002");
-        add_general_on(&connection, &first, "", b"first")
-            .await
-            .unwrap();
-        add_general_on(&connection, &second, "", b"second")
-            .await
-            .unwrap();
-        add_general_on(&connection, &first, "", b"").await.unwrap();
-        assert_eq!(
-            load_general_on(&connection, &first).await.unwrap(),
-            AHashMap::from([(String::new(), Vec::new())])
-        );
-        assert_eq!(
-            load_general_on(&connection, &second).await.unwrap(),
-            AHashMap::from([(String::new(), b"second".to_vec())])
-        );
-    }
-
-    #[tokio::test]
-    async fn general_query_failures_and_invalid_owners_are_raised() {
-        let owner = TraderId::from("TESTER-000");
-        let connection = ConnectionDouble {
-            fail: true,
-            ..Default::default()
-        };
-        assert_eq!(
-            add_general_on(&connection, &owner, "key", b"value")
-                .await
-                .unwrap_err()
-                .to_string(),
-            "write refused"
-        );
-        assert_eq!(
-            load_general_on(&connection, &owner)
-                .await
-                .unwrap_err()
-                .to_string(),
-            "read refused"
-        );
-        let connection = ConnectionDouble {
-            invalid_owner: true,
-            ..Default::default()
-        };
-        add_general_on(&connection, &owner, "key", b"value")
-            .await
-            .unwrap();
-        assert!(load_general_on(&connection, &owner).await.is_err());
-    }
+async fn keys_general_on(
+    connection: &impl GeneralConnection,
+    trader_id: &TraderId,
+    prefix: &str,
+) -> anyhow::Result<Vec<String>> {
+    let mut keys = connection
+        .key_names(
+            "SELECT id FROM public.general WHERE trader_id=$1",
+            trader_id,
+        )
+        .await?;
+    keys.retain(|key| key.starts_with(prefix));
+    keys.sort();
+    keys.dedup();
+    Ok(keys)
 }
 
 impl DatabaseQueries {
@@ -289,6 +259,45 @@ impl DatabaseQueries {
         trader_id: &TraderId,
     ) -> anyhow::Result<AHashMap<String, Vec<u8>>> {
         load_general_on(pool, trader_id).await
+    }
+
+    /// Reads one trader-owned general document.
+    ///
+    /// # Errors
+    ///
+    /// Returns the database read error.
+    pub async fn load_general(
+        pool: &PgPool,
+        trader_id: &TraderId,
+        key: &str,
+    ) -> anyhow::Result<Option<Vec<u8>>> {
+        load_one_general_on(pool, trader_id, key).await
+    }
+
+    /// Deletes one trader-owned general document and returns its affected-row count.
+    ///
+    /// # Errors
+    ///
+    /// Returns the database deletion error.
+    pub async fn delete_general(
+        pool: &PgPool,
+        trader_id: &TraderId,
+        key: &str,
+    ) -> anyhow::Result<u64> {
+        delete_general_on(pool, trader_id, key).await
+    }
+
+    /// Lists sorted unique keys with a literal, case-sensitive prefix.
+    ///
+    /// # Errors
+    ///
+    /// Returns the database listing error.
+    pub async fn keys_general(
+        pool: &PgPool,
+        trader_id: &TraderId,
+        prefix: &str,
+    ) -> anyhow::Result<Vec<String>> {
+        keys_general_on(pool, trader_id, prefix).await
     }
 
     /// Inserts or ignores a `Currency` row via the provided `pool`.
@@ -1737,5 +1746,278 @@ impl DatabaseQueries {
             results.push(custom);
         }
         Ok(results)
+    }
+}
+
+#[cfg(test)]
+mod general_tests {
+    use std::sync::Mutex;
+
+    use super::*;
+
+    #[derive(Default)]
+    struct ConnectionDouble {
+        rows: Mutex<AHashMap<(TraderId, String), Vec<u8>>>,
+        fail: bool,
+        invalid_owner: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl GeneralConnection for ConnectionDouble {
+        async fn value(
+            &self,
+            statement: &str,
+            trader_id: &TraderId,
+            key: &str,
+        ) -> anyhow::Result<Option<Vec<u8>>> {
+            assert_eq!(
+                statement,
+                "SELECT value FROM public.general WHERE trader_id=$1 AND id=$2"
+            );
+
+            if self.fail {
+                anyhow::bail!("read refused");
+            }
+            Ok(self
+                .rows
+                .lock()
+                .unwrap()
+                .get(&(*trader_id, key.to_string()))
+                .cloned())
+        }
+
+        async fn delete(
+            &self,
+            statement: &str,
+            trader_id: &TraderId,
+            key: &str,
+        ) -> anyhow::Result<u64> {
+            assert_eq!(
+                statement,
+                "DELETE FROM public.general WHERE trader_id=$1 AND id=$2"
+            );
+
+            if self.fail {
+                anyhow::bail!("delete refused");
+            }
+            Ok(u64::from(
+                self.rows
+                    .lock()
+                    .unwrap()
+                    .remove(&(*trader_id, key.to_string()))
+                    .is_some(),
+            ))
+        }
+
+        async fn key_names(
+            &self,
+            statement: &str,
+            trader_id: &TraderId,
+        ) -> anyhow::Result<Vec<String>> {
+            assert_eq!(
+                statement,
+                "SELECT id FROM public.general WHERE trader_id=$1"
+            );
+
+            if self.fail {
+                anyhow::bail!("listing refused");
+            }
+            Ok(self
+                .rows
+                .lock()
+                .unwrap()
+                .keys()
+                .filter(|(owner, _)| owner == trader_id)
+                .map(|(_, key)| key.clone())
+                .collect())
+        }
+
+        async fn upsert(
+            &self,
+            statement: &str,
+            trader_id: &TraderId,
+            key: &str,
+            value: &[u8],
+        ) -> anyhow::Result<()> {
+            assert_eq!(
+                statement,
+                "INSERT INTO public.general(trader_id,id,value) VALUES($1,$2,$3) ON CONFLICT(trader_id,id) DO UPDATE SET value=EXCLUDED.value"
+            );
+
+            if self.fail {
+                anyhow::bail!("write refused");
+            }
+            self.rows
+                .lock()
+                .unwrap()
+                .insert((*trader_id, key.to_string()), value.to_vec());
+            Ok(())
+        }
+
+        async fn documents(
+            &self,
+            statement: &str,
+            trader_id: &TraderId,
+        ) -> anyhow::Result<Vec<GeneralRow>> {
+            assert_eq!(
+                statement,
+                "SELECT trader_id,id,value FROM public.general WHERE trader_id=$1"
+            );
+
+            if self.fail {
+                anyhow::bail!("read refused");
+            }
+            Ok(self
+                .rows
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|((owner, _), _)| owner == trader_id)
+                .map(|((owner, key), value)| GeneralRow {
+                    trader_id: if self.invalid_owner {
+                        "invalid".to_string()
+                    } else {
+                        owner.to_string()
+                    },
+                    id: key.clone(),
+                    value: value.clone(),
+                })
+                .collect())
+        }
+    }
+
+    #[tokio::test]
+    async fn test_general_single_reads_deletes_and_literal_listing_bind_the_owner() {
+        let connection = ConnectionDouble::default();
+        let first = TraderId::from("FIRST-001");
+        let second = TraderId::from("SECOND-002");
+
+        for key in ["key_", "key%", "key[", "key?", "key*"] {
+            add_general_on(&connection, &first, key, b"").await.unwrap();
+        }
+        add_general_on(&connection, &second, "key%", b"other")
+            .await
+            .unwrap();
+        assert_eq!(
+            load_one_general_on(&connection, &first, "key%")
+                .await
+                .unwrap(),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            load_one_general_on(&connection, &first, "missing")
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            keys_general_on(&connection, &first, "key%").await.unwrap(),
+            vec!["key%"]
+        );
+        assert_eq!(
+            keys_general_on(&connection, &first, "key").await.unwrap(),
+            vec!["key%", "key*", "key?", "key[", "key_"]
+        );
+        assert_eq!(
+            delete_general_on(&connection, &first, "key%")
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            delete_general_on(&connection, &first, "key%")
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            load_one_general_on(&connection, &second, "key%")
+                .await
+                .unwrap(),
+            Some(b"other".to_vec())
+        );
+    }
+
+    #[tokio::test]
+    async fn test_general_single_query_failures_never_become_absence_or_zero() {
+        let connection = ConnectionDouble {
+            fail: true,
+            ..Default::default()
+        };
+        let owner = TraderId::from("TESTER-000");
+        assert_eq!(
+            load_one_general_on(&connection, &owner, "key")
+                .await
+                .unwrap_err()
+                .to_string(),
+            "read refused"
+        );
+        assert_eq!(
+            delete_general_on(&connection, &owner, "key")
+                .await
+                .unwrap_err()
+                .to_string(),
+            "delete refused"
+        );
+        assert_eq!(
+            keys_general_on(&connection, &owner, "")
+                .await
+                .unwrap_err()
+                .to_string(),
+            "listing refused"
+        );
+    }
+
+    #[tokio::test]
+    async fn scoped_general_queries_bind_owner_and_upsert_only_that_owner() {
+        let connection = ConnectionDouble::default();
+        let first = TraderId::from("FIRST-001");
+        let second = TraderId::from("SECOND-002");
+        add_general_on(&connection, &first, "", b"first")
+            .await
+            .unwrap();
+        add_general_on(&connection, &second, "", b"second")
+            .await
+            .unwrap();
+        add_general_on(&connection, &first, "", b"").await.unwrap();
+        assert_eq!(
+            load_general_on(&connection, &first).await.unwrap(),
+            AHashMap::from([(String::new(), Vec::new())])
+        );
+        assert_eq!(
+            load_general_on(&connection, &second).await.unwrap(),
+            AHashMap::from([(String::new(), b"second".to_vec())])
+        );
+    }
+
+    #[tokio::test]
+    async fn general_query_failures_and_invalid_owners_are_raised() {
+        let owner = TraderId::from("TESTER-000");
+        let connection = ConnectionDouble {
+            fail: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            add_general_on(&connection, &owner, "key", b"value")
+                .await
+                .unwrap_err()
+                .to_string(),
+            "write refused"
+        );
+        assert_eq!(
+            load_general_on(&connection, &owner)
+                .await
+                .unwrap_err()
+                .to_string(),
+            "read refused"
+        );
+        let connection = ConnectionDouble {
+            invalid_owner: true,
+            ..Default::default()
+        };
+        add_general_on(&connection, &owner, "key", b"value")
+            .await
+            .unwrap();
+        assert!(load_general_on(&connection, &owner).await.is_err());
     }
 }

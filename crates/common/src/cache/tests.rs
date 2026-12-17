@@ -17,7 +17,7 @@
 
 #[cfg(feature = "defi")]
 use std::sync::Arc;
-use std::{borrow::Cow, cell::RefCell, rc::Rc};
+use std::{borrow::Cow, cell::RefCell, rc::Rc, sync::Mutex};
 
 use ahash::{AHashMap, AHashSet};
 use bytes::Bytes;
@@ -545,13 +545,17 @@ fn test_cache_positions_skips_malformed_position_oms() {
     let position = snapshot_test_position();
     let position_id = position.id;
     let database = SnapshotBlobTestDatabase {
-        general: AHashMap::from([(
-            super::position_oms_key(position_id),
+        general: Mutex::new(AHashMap::from([(
+            (
+                TraderId::from("TESTER-000"),
+                super::position_oms_key(position_id),
+            ),
             Bytes::from_static(b"invalid"),
-        )]),
+        )])),
         positions: AHashMap::from([(position_id, position)]),
         fail_add: false,
         fail_update_order: false,
+        general_error: None,
     };
     let mut cache = Cache::default();
     cache.set_database(Box::new(database));
@@ -6830,47 +6834,165 @@ fn snapshot_test_position() -> Position {
     Position::new(&audusd_sim, fill.into())
 }
 
+#[rstest]
+#[case(false)]
+#[case(true)]
+fn test_general_delete_present_and_absent(#[case] backed: bool) {
+    let mut cache = Cache::default();
+
+    if backed {
+        cache.set_database(Box::new(SnapshotBlobTestDatabase::default()));
+    }
+    cache.add("document", Bytes::from_static(b"value")).unwrap();
+    assert_eq!(cache.delete("document").unwrap(), 1);
+    assert_eq!(cache.get("document").unwrap(), None);
+    assert_eq!(cache.delete("document").unwrap(), 0);
+}
+
+#[rstest]
+fn test_general_backend_only_and_stale_memory_delete() {
+    let mut cache = Cache::default();
+    cache.set_database(Box::new(SnapshotBlobTestDatabase::with_general(
+        "backend".to_string(),
+        Bytes::new(),
+    )));
+    assert_eq!(cache.get("backend").unwrap(), None);
+    assert_eq!(cache.delete("backend").unwrap(), 1);
+    cache.general.insert("stale".to_string(), Bytes::new());
+    assert_eq!(cache.delete("stale").unwrap(), 0);
+    assert!(!cache.general.contains_key("stale"));
+}
+
+#[rstest]
+fn test_general_backend_failure_keeps_memory_and_is_not_masked_by_listing() {
+    let mut cache = Cache::default();
+    cache.set_database(Box::new(SnapshotBlobTestDatabase {
+        general_error: Some("general refused"),
+        ..Default::default()
+    }));
+    cache
+        .general
+        .insert("document".to_string(), Bytes::from_static(b"value"));
+    assert_eq!(
+        cache.delete("document").unwrap_err().to_string(),
+        "general refused"
+    );
+    assert_eq!(
+        cache.get("document").unwrap(),
+        Some(&Bytes::from_static(b"value"))
+    );
+    assert_eq!(cache.keys("").unwrap_err().to_string(), "general refused");
+}
+
+#[rstest]
+fn test_general_key_accessor_returns_a_borrow_error() {
+    let cell = RefCell::new(Cache::default());
+    let api = CacheApi::new(&cell);
+    let _borrowed = cell.borrow_mut();
+    assert!(api.keys("").is_err());
+}
+
+#[rstest]
+fn test_general_key_union_is_sorted_unique_literal_and_read_only() {
+    let mut cache = Cache::default();
+    cache.set_database(Box::new(SnapshotBlobTestDatabase::with_general(
+        "backend".to_string(),
+        Bytes::new(),
+    )));
+
+    for key in ["z", "a*", "ab", "A", "backend"] {
+        cache.general.insert(key.to_string(), Bytes::new());
+    }
+    let before = cache.general.clone();
+    assert_eq!(
+        cache.keys("").unwrap(),
+        vec!["A", "a*", "ab", "backend", "z"]
+    );
+    assert_eq!(cache.keys("a*").unwrap(), vec!["a*"]);
+    assert_eq!(cache.general, before);
+    let cell = RefCell::new(cache);
+    assert_eq!(CacheApi::new(&cell).keys("a").unwrap(), vec!["a*", "ab"]);
+}
+
+#[rstest]
+fn test_general_loaded_empty_and_unicode_keys_keep_presence() {
+    for key in ["", "\u{00e9}:key"] {
+        let mut cache = Cache::default();
+        cache.set_database(Box::new(SnapshotBlobTestDatabase::with_general(
+            key.to_string(),
+            Bytes::new(),
+        )));
+        cache.cache_general().unwrap();
+        assert!(cache.general.contains_key(key));
+        assert_eq!(cache.keys(key).unwrap(), vec![key]);
+        assert_eq!(cache.delete(key).unwrap(), 1);
+        assert!(!cache.general.contains_key(key));
+    }
+}
+
+#[rstest]
+fn test_snapshot_database_general_contract() {
+    let database = SnapshotBlobTestDatabase::default();
+    assert_eq!(database.load_general("").unwrap(), None);
+    database.add(String::new(), Bytes::new()).unwrap();
+    assert_eq!(database.load_general("").unwrap(), Some(Bytes::new()));
+    assert_eq!(database.keys_general("").unwrap(), vec![""]);
+    assert_eq!(
+        database.load().unwrap(),
+        AHashMap::from([(String::new(), Bytes::new())])
+    );
+    assert_eq!(database.delete_general("").unwrap(), 1);
+    assert_eq!(database.delete_general("").unwrap(), 0);
+}
+
 #[derive(Default)]
 struct SnapshotBlobTestDatabase {
-    general: AHashMap<String, Bytes>,
+    general: Mutex<AHashMap<(TraderId, String), Bytes>>,
     positions: AHashMap<PositionId, Position>,
     fail_add: bool,
     fail_update_order: bool,
+    general_error: Option<&'static str>,
 }
 
 impl SnapshotBlobTestDatabase {
     fn with_general(key: String, value: Bytes) -> Self {
         let mut general = AHashMap::new();
-        general.insert(key, value);
+        general.insert((TraderId::from("TESTER-000"), key), value);
         Self {
-            general,
+            general: Mutex::new(general),
             positions: AHashMap::new(),
             fail_add: false,
             fail_update_order: false,
+            general_error: None,
         }
     }
 
     fn with_position_oms(position: Position, oms_type: OmsType) -> Self {
         let position_id = position.id;
         let general = AHashMap::from([(
-            super::position_oms_key(position_id),
+            (
+                TraderId::from("TESTER-000"),
+                super::position_oms_key(position_id),
+            ),
             Bytes::from(serde_json::to_vec(&oms_type).unwrap()),
         )]);
         let positions = AHashMap::from([(position_id, position)]);
         Self {
-            general,
+            general: Mutex::new(general),
             positions,
             fail_add: false,
             fail_update_order: false,
+            general_error: None,
         }
     }
 
     fn fail_add() -> Self {
         Self {
-            general: AHashMap::new(),
+            general: Mutex::default(),
             positions: AHashMap::new(),
             fail_add: true,
             fail_update_order: false,
+            general_error: None,
         }
     }
 
@@ -6884,6 +7006,49 @@ impl SnapshotBlobTestDatabase {
 
 #[async_trait::async_trait]
 impl CacheDatabaseAdapter for SnapshotBlobTestDatabase {
+    fn load_general(&self, key: &str) -> anyhow::Result<Option<Bytes>> {
+        if let Some(message) = self.general_error {
+            anyhow::bail!("{message}");
+        }
+        Ok(self
+            .general
+            .lock()
+            .unwrap()
+            .get(&(TraderId::from("TESTER-000"), key.to_string()))
+            .cloned())
+    }
+
+    fn delete_general(&self, key: &str) -> anyhow::Result<u64> {
+        if let Some(message) = self.general_error {
+            anyhow::bail!("{message}");
+        }
+        Ok(u64::from(
+            self.general
+                .lock()
+                .unwrap()
+                .remove(&(TraderId::from("TESTER-000"), key.to_string()))
+                .is_some(),
+        ))
+    }
+
+    fn keys_general(&self, prefix: &str) -> anyhow::Result<Vec<String>> {
+        if let Some(message) = self.general_error {
+            anyhow::bail!("{message}");
+        }
+        let mut keys = self
+            .general
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|(owner, key)| {
+                *owner == TraderId::from("TESTER-000") && key.starts_with(prefix)
+            })
+            .map(|(_, key)| key.clone())
+            .collect::<Vec<_>>();
+        keys.sort();
+        Ok(keys)
+    }
+
     fn close(&mut self) -> anyhow::Result<()> {
         Ok(())
     }
@@ -6897,7 +7062,17 @@ impl CacheDatabaseAdapter for SnapshotBlobTestDatabase {
     }
 
     fn load(&self) -> anyhow::Result<AHashMap<String, Bytes>> {
-        Ok(self.general.clone())
+        if let Some(message) = self.general_error {
+            anyhow::bail!("{message}");
+        }
+        Ok(self
+            .general
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|((owner, _), _)| *owner == TraderId::from("TESTER-000"))
+            .map(|((_, key), value)| (key.clone(), value.clone()))
+            .collect())
     }
 
     async fn load_currencies(&self) -> anyhow::Result<AHashMap<Ustr, Currency>> {
@@ -7014,10 +7189,14 @@ impl CacheDatabaseAdapter for SnapshotBlobTestDatabase {
         Ok(Vec::new())
     }
 
-    fn add(&self, _key: String, _value: Bytes) -> anyhow::Result<()> {
+    fn add(&self, key: String, value: Bytes) -> anyhow::Result<()> {
         if self.fail_add {
             anyhow::bail!("add failed");
         }
+        self.general
+            .lock()
+            .unwrap()
+            .insert((TraderId::from("TESTER-000"), key), value);
         Ok(())
     }
 

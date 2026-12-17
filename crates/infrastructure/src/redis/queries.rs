@@ -134,7 +134,7 @@ impl DatabaseQueries {
     ///
     /// Returns an error if the Redis scan operation fails.
     pub async fn scan_keys(
-        con: &mut ConnectionManager,
+        con: &mut (impl redis::aio::ConnectionLike + Send),
         pattern: String,
     ) -> anyhow::Result<Vec<String>> {
         let mut result = Vec::new();

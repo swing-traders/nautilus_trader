@@ -306,6 +306,10 @@ impl DatabaseCommand {
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.core.nautilus_pyo3.infrastructure")
 )]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.infrastructure")
+)]
 pub struct RedisCacheDatabase {
     pub con: ConnectionManager,
     pub trader_id: TraderId,
@@ -326,7 +330,106 @@ impl Debug for RedisCacheDatabase {
     }
 }
 
+fn escape_general_namespace(namespace: &str) -> String {
+    let mut escaped = String::new();
+
+    for character in namespace.chars() {
+        if matches!(character, '\\' | '*' | '?' | '[' | ']') {
+            escaped.push('\\');
+        }
+        escaped.push(character);
+    }
+    escaped
+}
+
+async fn general_keys_on(
+    con: &mut (impl redis::aio::ConnectionLike + Send),
+    namespace: &str,
+    prefix: &str,
+) -> anyhow::Result<Vec<String>> {
+    let pattern = format!("{}*", escape_general_namespace(namespace));
+    let physical_keys = DatabaseQueries::scan_keys(con, pattern).await?;
+    let mut keys = Vec::new();
+
+    for physical_key in physical_keys {
+        let key = physical_key.strip_prefix(namespace).ok_or_else(|| {
+            anyhow::anyhow!("general key outside configured namespace: {physical_key:?}")
+        })?;
+
+        if key.starts_with(prefix) {
+            keys.push(key.to_string());
+        }
+    }
+    keys.sort();
+    keys.dedup();
+    Ok(keys)
+}
+
+async fn general_value_on(
+    con: &mut (impl redis::aio::ConnectionLike + Send),
+    full_key: &str,
+) -> anyhow::Result<Option<Bytes>> {
+    Ok(redis::cmd("GET").arg(full_key).query_async(con).await?)
+}
+
+async fn general_documents_on(
+    con: &mut (impl redis::aio::ConnectionLike + Send),
+    namespace: &str,
+) -> anyhow::Result<AHashMap<String, Bytes>> {
+    let keys = general_keys_on(con, namespace, "").await?;
+    let mut documents = AHashMap::new();
+
+    for key in keys {
+        let value = general_value_on(con, &format!("{namespace}{key}")).await?;
+
+        if let Some(value) = value {
+            documents.insert(key, value);
+        }
+    }
+    Ok(documents)
+}
+
+fn general_delete_pipeline(full_key: &str) -> Pipeline {
+    let mut pipeline = redis::pipe();
+    pipeline.del(full_key);
+    pipeline
+}
+
 impl RedisCacheDatabase {
+    /// Reads a local general document without confusing empty bytes with absence.
+    ///
+    /// # Errors
+    ///
+    /// Returns Redis read and channel errors, including wrong stored types.
+    pub fn load_general(&self, key: &str) -> anyhow::Result<Option<Bytes>> {
+        let mut con = self.con.clone();
+        let full_key = format!("{}:general:{key}", self.trader_key);
+        let (tx, rx) = mpsc::sync_channel(1);
+
+        get_runtime().spawn(async move {
+            let result = general_value_on(&mut con, &full_key).await;
+            let _ = tx.send(result);
+        });
+        blocking_recv(&rx).map_err(|e| anyhow::anyhow!("load_general channel closed: {e}"))?
+    }
+
+    /// Lists sorted unique local general keys using a literal prefix.
+    ///
+    /// # Errors
+    ///
+    /// Returns Redis scan and channel errors.
+    pub fn keys_general(&self, prefix: &str) -> anyhow::Result<Vec<String>> {
+        let mut con = self.con.clone();
+        let namespace = format!("{}:general:", self.trader_key);
+        let prefix = prefix.to_string();
+        let (tx, rx) = mpsc::sync_channel(1);
+
+        get_runtime().spawn(async move {
+            let result = general_keys_on(&mut con, &namespace, &prefix).await;
+            let _ = tx.send(result);
+        });
+        blocking_recv(&rx).map_err(|e| anyhow::anyhow!("keys_general channel closed: {e}"))?
+    }
     /// Creates a new [`RedisCacheDatabase`] instance for the given `trader_id`, `instance_id`, and `config`.
     ///
     /// # Errors
@@ -1047,8 +1150,7 @@ impl CacheWriter {
         let Some(Op::DeleteGeneral { key, .. }) = self.held.ops.get(&id) else {
             panic!("held op {id} is not a general delete");
         };
-        let mut pipe = redis::pipe();
-        pipe.del(key);
+        let pipe = general_delete_pipeline(key);
         let deleted = self.until_answered::<(u64,)>(pipe).await;
         let Some(Op::DeleteGeneral { reply, .. }) = self.held.remove(id) else {
             panic!("held op {id} is not a general delete");
@@ -2082,36 +2184,12 @@ impl CacheDatabaseAdapter for RedisCacheDatabaseAdapter {
     }
 
     fn load(&self) -> anyhow::Result<AHashMap<String, Bytes>> {
-        let con = self.database.con.clone();
-        let trader_key = self.database.trader_key.clone();
+        let mut con = self.database.con.clone();
+        let namespace = format!("{}:general:", self.database.trader_key);
         let (tx, rx) = mpsc::channel();
 
         get_runtime().spawn(async move {
-            let result = async {
-                let pattern = format!("{trader_key}{REDIS_DELIMITER}{GENERAL}:*");
-                let mut con_scan = con.clone();
-                let keys = DatabaseQueries::scan_keys(&mut con_scan, pattern).await?;
-                if keys.is_empty() {
-                    return Ok(AHashMap::new());
-                }
-
-                let values = DatabaseQueries::read_bulk(&con, &keys).await?;
-                let prefix = format!("{trader_key}{REDIS_DELIMITER}{GENERAL}{REDIS_DELIMITER}");
-                let mut general = AHashMap::new();
-
-                for (key, value) in keys.into_iter().zip(values) {
-                    let Some(value) = value else {
-                        continue;
-                    };
-
-                    if let Some(clean_key) = key.strip_prefix(&prefix) {
-                        general.insert(clean_key.to_string(), value);
-                    }
-                }
-
-                Ok(general)
-            }
-            .await;
+            let result = general_documents_on(&mut con, &namespace).await;
 
             if let Err(e) = tx.send(result) {
                 log::error!("Failed to send general load result: {e:?}");
@@ -2119,6 +2197,18 @@ impl CacheDatabaseAdapter for RedisCacheDatabaseAdapter {
         });
 
         blocking_recv(&rx).map_err(|e| anyhow::anyhow!("load channel closed: {e}"))?
+    }
+
+    fn load_general(&self, key: &str) -> anyhow::Result<Option<Bytes>> {
+        self.database.load_general(key)
+    }
+
+    fn delete_general(&self, key: &str) -> anyhow::Result<u64> {
+        self.database.delete_general(key)
+    }
+
+    fn keys_general(&self, prefix: &str) -> anyhow::Result<Vec<String>> {
+        self.database.keys_general(prefix)
     }
 
     async fn load_currencies(&self) -> anyhow::Result<AHashMap<Ustr, Currency>> {
@@ -2703,6 +2793,186 @@ impl CacheDatabaseAdapter for RedisCacheDatabaseAdapter {
             format!("{HEALTH}{REDIS_DELIMITER}heartbeat"),
             Some(vec![Bytes::from(timestamp)]),
         )
+    }
+}
+
+#[cfg(test)]
+mod general_tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct ConnectionDouble {
+        commands: Vec<Vec<u8>>,
+        replies: VecDeque<redis::RedisResult<redis::Value>>,
+    }
+
+    impl redis::aio::ConnectionLike for ConnectionDouble {
+        fn req_packed_command<'a>(
+            &'a mut self,
+            command: &'a redis::Cmd,
+        ) -> redis::RedisFuture<'a, redis::Value> {
+            self.commands.push(command.get_packed_command());
+            Box::pin(std::future::ready(
+                self.replies.pop_front().expect("unexpected Redis command"),
+            ))
+        }
+
+        fn req_packed_commands<'a>(
+            &'a mut self,
+            pipeline: &'a Pipeline,
+            offset: usize,
+            count: usize,
+        ) -> redis::RedisFuture<'a, Vec<redis::Value>> {
+            assert_eq!(offset, 0);
+            self.commands.push(pipeline.get_packed_pipeline());
+            let result = (0..count)
+                .map(|_| self.replies.pop_front().expect("unexpected Redis pipeline"))
+                .collect();
+            Box::pin(std::future::ready(result))
+        }
+
+        fn get_db(&self) -> i64 {
+            0
+        }
+    }
+
+    fn scan_reply(cursor: u64, keys: &[&str]) -> redis::Value {
+        redis::Value::Array(vec![
+            redis::Value::BulkString(cursor.to_string().into_bytes()),
+            redis::Value::Array(
+                keys.iter()
+                    .map(|key| redis::Value::BulkString(key.as_bytes().to_vec()))
+                    .collect(),
+            ),
+        ])
+    }
+
+    #[tokio::test]
+    async fn test_general_scan_escapes_namespace_and_filters_prefix_literally() {
+        let namespace = r"trader-desk:[a]*?\-001:general:";
+        let first = format!("{namespace}a*");
+        let other = format!("{namespace}ab");
+        let mut con = ConnectionDouble {
+            replies: VecDeque::from([
+                Ok(scan_reply(7, &[&first, &other])),
+                Ok(scan_reply(0, &[&first])),
+            ]),
+            ..Default::default()
+        };
+        assert_eq!(
+            general_keys_on(&mut con, namespace, "a*").await.unwrap(),
+            vec!["a*"]
+        );
+        let expected = redis::cmd("SCAN")
+            .arg(0)
+            .arg("MATCH")
+            .arg(r"trader-desk:\[a\]\*\?\\-001:general:*")
+            .arg("COUNT")
+            .arg(5000)
+            .get_packed_command();
+        assert_eq!(con.commands[0], expected);
+        assert_eq!(con.commands.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_general_reload_preserves_empty_bytes_and_exact_instance_namespace() {
+        let namespace = "trader-desk:alpha-001:12345678-1234-4234-8234-123456789abc:general:";
+        let empty = format!("{namespace}empty");
+        let gone = format!("{namespace}gone");
+        let plain = format!("{namespace}\u{00e9}:plain");
+        let mut con = ConnectionDouble {
+            replies: VecDeque::from([
+                Ok(scan_reply(0, &[&plain, &gone, &empty])),
+                Ok(redis::Value::BulkString(Vec::new())),
+                Ok(redis::Value::Nil),
+                Ok(redis::Value::BulkString(b"\x00\xff".to_vec())),
+            ]),
+            ..Default::default()
+        };
+        assert_eq!(
+            general_documents_on(&mut con, namespace).await.unwrap(),
+            AHashMap::from([
+                ("empty".to_string(), Bytes::new()),
+                (
+                    "\u{00e9}:plain".to_string(),
+                    Bytes::from_static(b"\x00\xff")
+                ),
+            ])
+        );
+        assert_eq!(
+            con.commands[1],
+            redis::cmd("GET").arg(&empty).get_packed_command()
+        );
+        assert_eq!(
+            con.commands[2],
+            redis::cmd("GET").arg(&gone).get_packed_command()
+        );
+        assert_eq!(
+            con.commands[3],
+            redis::cmd("GET").arg(&plain).get_packed_command()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_general_scan_and_wrong_type_errors_propagate() {
+        let mut con = ConnectionDouble {
+            replies: VecDeque::from([Err(std::io::Error::from(
+                std::io::ErrorKind::ConnectionReset,
+            )
+            .into())]),
+            ..Default::default()
+        };
+        assert!(
+            general_keys_on(&mut con, "trader-TESTER-000:general:", "")
+                .await
+                .is_err()
+        );
+        let wrong_type =
+            redis::parse_redis_value(b"-WRONGTYPE general document is not a string\r\n")
+                .and_then(redis::Value::extract_error)
+                .unwrap_err();
+        let mut con = ConnectionDouble {
+            replies: VecDeque::from([
+                Ok(scan_reply(0, &["trader-TESTER-000:general:document"])),
+                Err(wrong_type),
+            ]),
+            ..Default::default()
+        };
+        assert!(
+            general_documents_on(&mut con, "trader-TESTER-000:general:")
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("WRONGTYPE")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_general_delete_pipeline_keeps_the_exact_key_and_acknowledged_count() {
+        let full_key = "trader-other:desk-002:general:positions:ledger";
+        let pipeline = general_delete_pipeline(full_key);
+        let mut con = ConnectionDouble {
+            replies: VecDeque::from([
+                Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset).into()),
+                Ok(redis::Value::Int(0)),
+                Ok(redis::Value::Int(1)),
+            ]),
+            ..Default::default()
+        };
+        assert!(pipeline.query_async::<(u64,)>(&mut con).await.is_err());
+        assert_eq!(
+            pipeline.query_async::<(u64,)>(&mut con).await.unwrap(),
+            (0,)
+        );
+        assert_eq!(
+            pipeline.query_async::<(u64,)>(&mut con).await.unwrap(),
+            (1,)
+        );
+        let expected = redis::cmd("DEL").arg(full_key).get_packed_command();
+        assert_eq!(
+            con.commands,
+            vec![expected.clone(), expected.clone(), expected]
+        );
     }
 }
 

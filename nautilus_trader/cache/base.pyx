@@ -60,6 +60,14 @@ cdef class CacheFacade:
         """Abstract method (implement in subclass)."""
         raise NotImplementedError("method `add` must be implemented in the subclass")  # pragma: no cover
 
+    cpdef int delete(self, str key) except -1:
+        """Delete a general document after backend acknowledgement."""
+        raise NotImplementedError("method `delete` must be implemented in the subclass")
+
+    cpdef list keys(self, str prefix=""):
+        """List general keys matching a literal prefix."""
+        raise NotImplementedError("method `keys` must be implemented in the subclass")
+
 # -- DATA QUERIES ---------------------------------------------------------------------------------
 
     cpdef list quote_ticks(self, InstrumentId instrument_id):

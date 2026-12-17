@@ -518,7 +518,8 @@ mod tests {
 
     #[rstest]
     fn test_builder_with_cache_database() {
-        let builder = NautilusKernelBuilder::default().with_cache_database(Box::new(NoopAdapter));
+        let builder =
+            NautilusKernelBuilder::default().with_cache_database(Box::new(NoopAdapter::default()));
 
         assert!(builder.cache_database.is_some());
     }
@@ -893,10 +894,60 @@ mod tests {
         }
     }
 
-    struct NoopAdapter;
+    #[rstest]
+    fn test_builder_database_general_contract() {
+        let database = NoopAdapter::default();
+        assert_eq!(database.load_general("").unwrap(), None);
+        database.add(String::new(), Bytes::new()).unwrap();
+        assert_eq!(database.load_general("").unwrap(), Some(Bytes::new()));
+        assert_eq!(database.keys_general("").unwrap(), vec![""]);
+        assert_eq!(
+            database.load().unwrap(),
+            AHashMap::from([(String::new(), Bytes::new())])
+        );
+        assert_eq!(database.delete_general("").unwrap(), 1);
+        assert_eq!(database.delete_general("").unwrap(), 0);
+    }
+
+    #[derive(Default)]
+    struct NoopAdapter(std::sync::Mutex<AHashMap<(TraderId, String), Bytes>>);
 
     #[async_trait::async_trait]
     impl CacheDatabaseAdapter for NoopAdapter {
+        fn load_general(&self, key: &str) -> anyhow::Result<Option<Bytes>> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .get(&(TraderId::from("TESTER-000"), key.to_string()))
+                .cloned())
+        }
+
+        fn delete_general(&self, key: &str) -> anyhow::Result<u64> {
+            Ok(u64::from(
+                self.0
+                    .lock()
+                    .unwrap()
+                    .remove(&(TraderId::from("TESTER-000"), key.to_string()))
+                    .is_some(),
+            ))
+        }
+
+        fn keys_general(&self, prefix: &str) -> anyhow::Result<Vec<String>> {
+            let mut keys = self
+                .0
+                .lock()
+                .unwrap()
+                .keys()
+                .filter(|(owner, key)| {
+                    *owner == TraderId::from("TESTER-000") && key.starts_with(prefix)
+                })
+                .map(|(_, key)| key.clone())
+                .collect::<Vec<_>>();
+            keys.sort();
+            Ok(keys)
+        }
+
         fn close(&mut self) -> anyhow::Result<()> {
             Ok(())
         }
@@ -910,7 +961,14 @@ mod tests {
         }
 
         fn load(&self) -> anyhow::Result<AHashMap<String, Bytes>> {
-            Ok(AHashMap::new())
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|((owner, _), _)| *owner == TraderId::from("TESTER-000"))
+                .map(|((_, key), value)| (key.clone(), value.clone()))
+                .collect())
         }
 
         async fn load_currencies(&self) -> anyhow::Result<AHashMap<Ustr, Currency>> {
@@ -1041,7 +1099,11 @@ mod tests {
             Ok(Vec::new())
         }
 
-        fn add(&self, _key: String, _value: Bytes) -> anyhow::Result<()> {
+        fn add(&self, key: String, value: Bytes) -> anyhow::Result<()> {
+            self.0
+                .lock()
+                .unwrap()
+                .insert((TraderId::from("TESTER-000"), key), value);
             Ok(())
         }
 
