@@ -245,7 +245,7 @@ mod tests {
 
     #[rstest]
     fn general_manifest_requires_unique_keys_and_checked_owners() {
-        assert!(parse_general_owners(b"[]").unwrap().is_empty());
+        assert!(parse_general_owners(br#"[]"#).unwrap().is_empty());
         let owners = parse_general_owners(br#"[{"key":"","trader_id":"TESTER-000"}]"#).unwrap();
         assert_eq!(owners, vec![(String::new(), TraderId::from("TESTER-000"))]);
 
