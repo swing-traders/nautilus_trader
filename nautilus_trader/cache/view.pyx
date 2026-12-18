@@ -62,3 +62,23 @@ cdef class CacheDatabaseView:
         if trader_id == self._cache._database.trader_id:
             self._cache._general.pop(key, None)
         return deleted
+
+    cpdef object flush_trader(self, TraderId trader_id):
+        """Flush one stored trader and evict matching local memory after acknowledgement."""
+        if self._cache._disposed:
+            raise RuntimeError("cache database is closed")
+        Condition.not_none(trader_id, "trader_id")
+        cdef object deleted = self._cache._database.flush_trader(trader_id)
+        if trader_id == self._cache._database.trader_id:
+            self._cache.reset()
+            self._cache._currencies.clear()
+            self._cache._instruments.clear()
+            self._cache._synthetics.clear()
+            self._cache._xrate_symbols.clear()
+        return deleted
+
+    cpdef list traders(self):
+        """List only traders holding persisted state."""
+        if self._cache._disposed:
+            raise RuntimeError("cache database is closed")
+        return self._cache._database.traders()

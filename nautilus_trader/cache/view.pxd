@@ -23,3 +23,6 @@ cdef class CacheDatabaseView:
     cpdef list keys(self, str prefix=*)
     cpdef object load(self, TraderId trader_id, str key)
     cpdef int delete(self, TraderId trader_id, str key) except -1
+
+    cpdef object flush_trader(self, TraderId trader_id)
+    cpdef list traders(self)

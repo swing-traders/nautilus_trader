@@ -3933,6 +3933,24 @@ impl Cache {
         }
     }
 
+    /// Flushes this trader's storage before clearing all local state and definitions.
+    ///
+    /// # Errors
+    ///
+    /// Returns delivery errors or an error if the cache is disposed.
+    pub fn flush_trader(&mut self) -> anyhow::Result<u64> {
+        anyhow::ensure!(!self.disposed, CacheDatabaseViewError::Closed);
+        let deleted = match &self.database {
+            Some(database) => database.flush_trader(&database.trader_id())?,
+            None => 0,
+        };
+        self.reset();
+        self.currencies.clear();
+        self.instruments.clear();
+        self.synthetics.clear();
+        Ok(deleted)
+    }
+
     /// Flushes the caches database which permanently removes all persisted data.
     ///
     /// If flushing the database connection fails, an error is logged.

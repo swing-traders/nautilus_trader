@@ -59,6 +59,8 @@ cdef class CacheDatabaseFacade:
 
     cpdef void close(self)
     cpdef void flush(self)
+    cpdef object flush_trader(self, TraderId trader_id)
+    cpdef list traders(self)
     cpdef list[str] keys(self, str pattern=*)
     cpdef list[str] keys_all(self, str pattern)
     cpdef object load_general(self, str key)

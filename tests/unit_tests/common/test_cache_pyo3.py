@@ -392,3 +392,16 @@ class TestCachePyo3StrategyQueries:
 def test_native_cache_database_view_requires_database():
     with pytest.raises(ValueError, match="cache has no database"):
         Cache().database_view()
+
+
+def test_native_trader_flush_returns_zero_and_keeps_cache_usable_without_database():
+    cache = Cache()
+    instrument = TestInstrumentProviderPyo3.audusd_sim()
+    cache.add("document", b"memory")
+    assert cache.flush_trader() == 0
+    assert cache.get("document") is None
+    assert cache.instrument(instrument.id) is None
+    cache.add("usable", b"again")
+    assert cache.get("usable") == b"again"
+    with pytest.raises(ValueError, match="cache has no database"):
+        cache.database_view()

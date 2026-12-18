@@ -352,6 +352,81 @@ mod tests {
         assert_eq!(foreign_position.trader_id, TraderId::from("B-001"));
     }
 
+    #[tokio::test]
+    async fn test_trader_flush_fifo_timeout_acknowledges_failure_and_delivers_next_result() {
+        let pool = PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/unused")
+            .unwrap();
+        pool.close().await;
+        let owner = TraderId::from("A-001");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let observed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let records = observed.clone();
+        let handle = get_runtime().spawn(async move {
+            let mut values = AHashMap::new();
+            let mut first = true;
+            while let Some(command) = rx.recv().await {
+                match command {
+                    DatabaseQuery::Add(trader_id, key, value) => {
+                        assert_eq!(trader_id, owner);
+                        records.lock().unwrap().push("add");
+                        values.insert(key, value);
+                    }
+                    DatabaseQuery::FlushTrader { trader_id, reply } => {
+                        assert_eq!(trader_id, owner);
+                        records.lock().unwrap().push("flush");
+                        if first {
+                            first = false;
+                            reply_to_general_delete(
+                                Duration::from_millis(1),
+                                reply,
+                                std::future::pending::<anyhow::Result<u64>>(),
+                            )
+                            .await;
+                        } else {
+                            let count = u64::try_from(values.len()).unwrap();
+                            values.clear();
+                            reply.send(Ok(count)).unwrap();
+                        }
+                    }
+                    DatabaseQuery::Close => {
+                        records.lock().unwrap().push("close");
+                        break;
+                    }
+                    other => panic!("unexpected command: {other:?}"),
+                }
+            }
+        });
+        let mut database = PostgresCacheDatabase {
+            trader_id: owner,
+            pool,
+            tx,
+            handle: Some(handle),
+            response_timeout: Duration::from_secs(1),
+        };
+        database
+            .add("old".into(), Bytes::from_static(b"old"))
+            .unwrap();
+        assert!(
+            database
+                .flush_trader(&owner)
+                .unwrap_err()
+                .downcast_ref::<tokio::time::error::Elapsed>()
+                .is_some()
+        );
+        database
+            .add("later".into(), Bytes::from_static(b"later"))
+            .unwrap();
+        assert_eq!(database.flush_trader(&owner).unwrap(), 2);
+        assert_eq!(database.flush_trader(&owner).unwrap(), 0);
+        assert!(database.traders().is_err());
+        database.close().unwrap();
+        assert_eq!(
+            *observed.lock().unwrap(),
+            vec!["add", "flush", "add", "flush", "flush", "close"]
+        );
+    }
+
     use rstest::rstest;
     use serde_json::json;
 
@@ -645,6 +720,10 @@ pub enum DatabaseQuery {
         key: String,
         reply: std::sync::mpsc::SyncSender<anyhow::Result<u64>>,
     },
+    FlushTrader {
+        trader_id: TraderId,
+        reply: std::sync::mpsc::SyncSender<anyhow::Result<u64>>,
+    },
     AddCurrency(TraderId, Currency),
     AddInstrument(TraderId, InstrumentAny),
     AddOrder(TraderId, OrderInitialized, Option<ClientId>),
@@ -844,6 +923,26 @@ pub async fn get_pg_cache_database(trader_id: TraderId) -> anyhow::Result<Postgr
 
 #[async_trait::async_trait]
 impl CacheDatabaseAdapter for PostgresCacheDatabase {
+    fn flush_trader(&self, trader_id: &TraderId) -> anyhow::Result<u64> {
+        let (reply, rx) = std::sync::mpsc::sync_channel(1);
+        self.tx.send(DatabaseQuery::FlushTrader {
+            trader_id: *trader_id,
+            reply,
+        })?;
+        blocking_recv(&rx)?
+    }
+
+    fn traders(&self) -> anyhow::Result<Vec<TraderId>> {
+        let pool = self.pool.clone();
+        let timeout = self.response_timeout;
+        let (reply, rx) = std::sync::mpsc::sync_channel(1);
+        get_runtime().spawn(async move {
+            let result = with_response_timeout(timeout, DatabaseQueries::traders(&pool)).await;
+            let _ = reply.send(result);
+        });
+        blocking_recv(&rx)?
+    }
+
     fn trader_id(&self) -> TraderId {
         self.trader_id
     }
@@ -1803,6 +1902,15 @@ async fn drain_buffer(
     for cmd in buffer.drain(..) {
         let result: anyhow::Result<()> = match cmd {
             DatabaseQuery::Close => Ok(()),
+            DatabaseQuery::FlushTrader { trader_id, reply } => {
+                reply_to_general_delete(
+                    response_timeout,
+                    reply,
+                    DatabaseQueries::flush_trader(pool, &trader_id),
+                )
+                .await;
+                Ok(())
+            }
             DatabaseQuery::DeleteGeneral {
                 trader_id,
                 key,

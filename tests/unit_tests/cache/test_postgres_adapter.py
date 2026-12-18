@@ -27,6 +27,8 @@ class PostgresBridgeDouble:
     def __init__(self):
         self.connected = []
         self.closed = 0
+        self.flushed = []
+        self.trader_error = None
         self.values = {}
 
     def connect(self, trader_id, config_json):
@@ -45,6 +47,22 @@ class PostgresBridgeDouble:
     def delete_general_for(self, trader_id, key):
         assert str(trader_id) == "OTHER-002"
         return self.delete_general(key)
+
+    def flush_trader(self, trader_id):
+        from nautilus_trader.core import nautilus_pyo3
+
+        assert isinstance(trader_id, nautilus_pyo3.TraderId)
+        self.flushed.append(str(trader_id))
+        if self.trader_error is not None:
+            raise self.trader_error
+        return 2**40
+
+    def traders(self):
+        from nautilus_trader.core import nautilus_pyo3
+
+        if self.trader_error is not None:
+            raise self.trader_error
+        return [nautilus_pyo3.TraderId("OTHER-002")]
 
     def close(self):
         self.closed += 1
@@ -142,3 +160,22 @@ def test_postgres_addressed_facade_converts_native_owners(monkeypatch):
     assert database.delete_general_for(other, "document") == 1
     with pytest.raises(AttributeError):
         database.trader_id = other
+
+
+def test_postgres_trader_bridge_preserves_count_width_and_typed_owners(monkeypatch):
+    backing = PostgresBridgeDouble()
+    monkeypatch.setattr(adapter, "PostgresCacheDatabase", backing)
+    database = adapter.CachePostgresAdapter(TraderId("TESTER-000"))
+    owner = TraderId("OTHER-002")
+    assert database.flush_trader(owner) == 2**40
+    assert backing.flushed == ["OTHER-002"]
+    assert database.traders() == [owner]
+    assert isinstance(database.traders()[0], TraderId)
+    backing.trader_error = RuntimeError("backend refused")
+    with pytest.raises(RuntimeError, match="backend refused"):
+        database.flush_trader(owner)
+    with pytest.raises(RuntimeError, match="backend refused"):
+        database.traders()
+    for invalid in [None, "OTHER-002"]:
+        with pytest.raises(TypeError):
+            database.flush_trader(invalid)

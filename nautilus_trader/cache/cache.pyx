@@ -1337,6 +1337,20 @@ cdef class Cache(CacheFacade):
         if self._database is not None:
             self._database.close()
 
+    cpdef object flush_trader(self):
+        """Flush persisted state before clearing local state and definitions."""
+        if self._disposed:
+            raise RuntimeError("cache database is closed")
+        cdef object deleted = 0
+        if self._database is not None:
+            deleted = self._database.flush_trader(self._database.trader_id)
+        self.reset()
+        self._currencies.clear()
+        self._instruments.clear()
+        self._synthetics.clear()
+        self._xrate_symbols.clear()
+        return deleted
+
     cpdef void flush_db(self):
         """
         Flush the caches database which permanently removes all persisted data.

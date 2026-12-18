@@ -259,6 +259,13 @@ cdef class CacheDatabaseAdapter(CacheDatabaseFacade):
         Condition.not_none(key, "key")
         return self._backing.delete_general_for(nautilus_pyo3.TraderId.from_str(str(trader_id)), key)
 
+    cpdef object flush_trader(self, TraderId trader_id):
+        Condition.not_none(trader_id, "trader_id")
+        return self._backing.flush_trader(nautilus_pyo3.TraderId.from_str(str(trader_id)))
+
+    cpdef list traders(self):
+        return [TraderId(str(owner)) for owner in self._backing.traders()]
+
     cpdef list keys_general(self, str prefix=""):
         Condition.not_none(prefix, "prefix")
         return self._backing.keys_general(prefix)

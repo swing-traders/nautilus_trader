@@ -42,6 +42,26 @@ use crate::redis::{
 #[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 impl RedisCacheDatabase {
+    /// Deletes the target trader's keys after this writer's preceding commands.
+    ///
+    /// # Errors
+    ///
+    /// Returns unsupported-profile, delivery or acknowledgement errors.
+    #[pyo3(name = "flush_trader")]
+    fn py_flush_trader(&self, py: Python<'_>, trader_id: TraderId) -> PyResult<u64> {
+        py.detach(|| self.flush_trader(&trader_id).map_err(to_pyruntime_err))
+    }
+
+    /// Lists sorted unique owners stated by stored trader-prefixed keys.
+    ///
+    /// # Errors
+    ///
+    /// Returns unsupported-profile, scan or acknowledgement errors.
+    #[pyo3(name = "traders")]
+    fn py_traders(&self, py: Python<'_>) -> PyResult<Vec<TraderId>> {
+        py.detach(|| self.traders().map_err(to_pyruntime_err))
+    }
+
     #[getter]
     #[pyo3(name = "trader_id")]
     fn py_trader_id(&self) -> TraderId {

@@ -930,6 +930,25 @@ mod tests {
 
     #[async_trait::async_trait]
     impl CacheDatabaseAdapter for NoopAdapter {
+        fn flush_trader(&self, trader_id: &TraderId) -> anyhow::Result<u64> {
+            let mut rows = self.0.lock().unwrap();
+            let before = rows.len();
+            rows.retain(|(owner, _), _| owner != trader_id);
+            Ok(u64::try_from(before - rows.len())?)
+        }
+        fn traders(&self) -> anyhow::Result<Vec<TraderId>> {
+            let mut owners = self
+                .0
+                .lock()
+                .unwrap()
+                .keys()
+                .map(|(owner, _)| *owner)
+                .collect::<Vec<_>>();
+            owners.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+            owners.dedup();
+            Ok(owners)
+        }
+
         fn trader_id(&self) -> TraderId {
             TraderId::from("TESTER-000")
         }

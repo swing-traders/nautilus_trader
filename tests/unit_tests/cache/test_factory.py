@@ -129,3 +129,30 @@ def test_factory_preserves_explicit_instance_id(monkeypatch):
     )
     assert seen[0]["instance_id"] is instance_id
     cache.dispose()
+
+
+@pytest.mark.parametrize("kind", ["redis", "postgres"])
+def test_factory_management_owner_is_absent_until_state_is_written(monkeypatch, kind):
+    class Database(MockCacheDatabase):
+        def __init__(self, *, trader_id, config, **kwargs):
+            super().__init__(trader_id)
+
+        def load(self):
+            raise AssertionError("implicit load")
+
+        def flush(self):
+            raise AssertionError("implicit database flush")
+
+    monkeypatch.setattr(
+        factory, "CacheDatabaseAdapter" if kind == "redis" else "CachePostgresAdapter", Database
+    )
+    owner = TraderId("MANAGEMENT-001")
+    cache = factory.create_cache(
+        config=CacheConfig(database=DatabaseConfig(type=kind)), trader_id=owner
+    )
+    view = cache.database_view()
+    assert view.traders() == []
+    cache.add("native-state", b"opaque")
+    assert view.traders() == [owner]
+    assert view.flush_trader(owner) == 1
+    assert view.traders() == []

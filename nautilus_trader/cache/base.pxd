@@ -57,6 +57,7 @@ cdef class CacheFacade:
     cpdef int delete(self, str key) except -1
     cpdef list keys(self, str prefix=*)
     cpdef object database_view(self)
+    cpdef object flush_trader(self)
 
 # -- DATA QUERIES ---------------------------------------------------------------------------------
 

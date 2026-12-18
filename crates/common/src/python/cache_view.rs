@@ -96,6 +96,26 @@ impl PyCacheDatabaseView {
 #[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 impl PyCacheDatabaseView {
+    #[pyo3(name = "flush_trader")]
+    fn py_flush_trader(&self, py: Python<'_>, trader_id: TraderId) -> PyResult<u64> {
+        self.with_cache(py, |cache| {
+            cache
+                .database_view()
+                .and_then(|mut view| view.flush_trader(&trader_id))
+                .map_err(to_pyruntime_err)
+        })
+    }
+
+    #[pyo3(name = "traders")]
+    fn py_traders(&self, py: Python<'_>) -> PyResult<Vec<TraderId>> {
+        self.with_cache(py, |cache| {
+            cache
+                .database_view()
+                .and_then(|view| view.traders())
+                .map_err(to_pyruntime_err)
+        })
+    }
+
     #[pyo3(name = "keys", signature = (prefix=""))]
     fn py_keys(&self, py: Python<'_>, prefix: &str) -> PyResult<Vec<(TraderId, String)>> {
         self.with_cache(py, |cache| {

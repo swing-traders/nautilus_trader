@@ -165,6 +165,33 @@ pub struct TestCacheDatabase {
 
 #[async_trait::async_trait]
 impl CacheDatabaseAdapter for TestCacheDatabase {
+    fn flush_trader(&self, trader_id: &TraderId) -> anyhow::Result<u64> {
+        let mut state = self.control.state.lock().unwrap();
+        let before = state.general.len() + state.actors.len() + state.strategies.len();
+        state.general.retain(|(owner, _), _| owner != trader_id);
+        if *trader_id == self.trader_id() {
+            state.actors.clear();
+            state.strategies.clear();
+        }
+        Ok(u64::try_from(
+            before - state.general.len() - state.actors.len() - state.strategies.len(),
+        )?)
+    }
+    fn traders(&self) -> anyhow::Result<Vec<TraderId>> {
+        let state = self.control.state.lock().unwrap();
+        let mut owners = state
+            .general
+            .keys()
+            .map(|(owner, _)| *owner)
+            .collect::<Vec<_>>();
+        if !state.actors.is_empty() || !state.strategies.is_empty() {
+            owners.push(self.trader_id());
+        }
+        owners.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        owners.dedup();
+        Ok(owners)
+    }
+
     fn trader_id(&self) -> TraderId {
         TraderId::from("TESTER-000")
     }

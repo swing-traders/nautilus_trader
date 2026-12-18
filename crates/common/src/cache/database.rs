@@ -78,6 +78,20 @@ pub trait CacheDatabaseAdapter {
     /// Returns the declared owner of local general documents.
     fn trader_id(&self) -> TraderId;
 
+    /// Removes every persisted storage unit owned by the target trader.
+    ///
+    /// # Errors
+    ///
+    /// Returns backend delivery errors.
+    fn flush_trader(&self, trader_id: &TraderId) -> anyhow::Result<u64>;
+
+    /// Lists sorted unique traders holding persisted state.
+    ///
+    /// # Errors
+    ///
+    /// Returns backend listing errors.
+    fn traders(&self) -> anyhow::Result<Vec<TraderId>>;
+
     /// Lists sorted unique owner/key pairs matching a literal local prefix.
     ///
     /// # Errors

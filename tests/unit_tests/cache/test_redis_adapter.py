@@ -30,6 +30,8 @@ class RedisBridgeDouble:
         self.values = {"": b"", "positions:ledger": b"value"}
         self.reads = []
         self.closed = 0
+        self.flushed = []
+        self.trader_error = None
         self.scan_error = None
 
     def keys_general(self, prefix=""):
@@ -74,6 +76,22 @@ class RedisBridgeDouble:
     def delete_general_for(self, trader_id, key):
         assert str(trader_id) == "OTHER-002"
         return self.delete_general(key)
+
+    def flush_trader(self, trader_id):
+        from nautilus_trader.core import nautilus_pyo3
+
+        assert isinstance(trader_id, nautilus_pyo3.TraderId)
+        self.flushed.append(str(trader_id))
+        if self.trader_error is not None:
+            raise self.trader_error
+        return 2**40
+
+    def traders(self):
+        from nautilus_trader.core import nautilus_pyo3
+
+        if self.trader_error is not None:
+            raise self.trader_error
+        return [nautilus_pyo3.TraderId("OTHER-002")]
 
     def close(self):
         self.closed += 1
@@ -139,3 +157,20 @@ def test_redis_addressed_facade_converts_native_owners(redis_facade):
     assert database.keys_general_all("positions:") == [(other, "positions:ledger")]
     assert database.load_general_for(other, "") == b""
     assert database.delete_general_for(other, "positions:ledger") == 1
+
+
+def test_redis_trader_bridge_preserves_count_width_and_typed_owners(redis_facade):
+    database, backing = redis_facade
+    owner = TraderId("OTHER-002")
+    assert database.flush_trader(owner) == 2**40
+    assert backing.flushed == ["OTHER-002"]
+    assert database.traders() == [owner]
+    assert isinstance(database.traders()[0], TraderId)
+    backing.trader_error = RuntimeError("backend refused")
+    with pytest.raises(RuntimeError, match="backend refused"):
+        database.flush_trader(owner)
+    with pytest.raises(RuntimeError, match="backend refused"):
+        database.traders()
+    for invalid in [None, "OTHER-002"]:
+        with pytest.raises((TypeError, ValueError)):
+            database.flush_trader(invalid)

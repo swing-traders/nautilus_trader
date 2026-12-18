@@ -35,6 +35,48 @@ pub struct CacheDatabaseView<'a> {
 }
 
 impl<'a> CacheDatabaseView<'a> {
+    /// Flushes one trader, clearing local memory only for the originating owner.
+    ///
+    /// # Errors
+    ///
+    /// Returns backend errors without changing memory.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the view loses its required database.
+    pub fn flush_trader(&mut self, trader_id: &TraderId) -> anyhow::Result<u64> {
+        let database = self
+            .cache
+            .database
+            .as_ref()
+            .expect("view requires a database");
+        let deleted = database.flush_trader(trader_id)?;
+        if *trader_id == database.trader_id() {
+            self.cache.reset();
+            self.cache.currencies.clear();
+            self.cache.instruments.clear();
+            self.cache.synthetics.clear();
+        }
+        Ok(deleted)
+    }
+
+    /// Lists traders holding storage without adding memory-only owners.
+    ///
+    /// # Errors
+    ///
+    /// Returns backend listing errors.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the view loses its required database.
+    pub fn traders(&self) -> anyhow::Result<Vec<TraderId>> {
+        self.cache
+            .database
+            .as_ref()
+            .expect("view requires a database")
+            .traders()
+    }
+
     pub(super) fn new(cache: &'a mut Cache) -> Self {
         Self { cache }
     }

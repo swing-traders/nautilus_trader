@@ -38,6 +38,16 @@ use crate::sql::{
 #[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 impl PostgresCacheDatabase {
+    #[pyo3(name = "flush_trader")]
+    fn py_flush_trader(&self, py: Python<'_>, trader_id: TraderId) -> PyResult<u64> {
+        py.detach(|| self.flush_trader(&trader_id).map_err(to_pyruntime_err))
+    }
+
+    #[pyo3(name = "traders")]
+    fn py_traders(&self, py: Python<'_>) -> PyResult<Vec<TraderId>> {
+        py.detach(|| self.traders().map_err(to_pyruntime_err))
+    }
+
     #[getter]
     #[pyo3(name = "trader_id")]
     fn py_trader_id(&self) -> TraderId {

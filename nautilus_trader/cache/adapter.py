@@ -104,6 +104,14 @@ class CachePostgresAdapter(CacheDatabaseFacade):
     def flush(self):
         self._backing.flush_db()
 
+    def flush_trader(self, trader_id: TraderId) -> int:
+        if not isinstance(trader_id, TraderId):
+            raise TypeError("trader_id must be a TraderId")
+        return self._backing.flush_trader(nautilus_pyo3.TraderId.from_str(str(trader_id)))
+
+    def traders(self) -> list[TraderId]:
+        return [TraderId(str(owner)) for owner in self._backing.traders()]
+
     def load(self):
         data = self._backing.load()
         return {key: bytes(value) for key, value in data.items()}

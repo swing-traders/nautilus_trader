@@ -73,6 +73,12 @@ cdef class CacheDatabaseFacade:
         """Abstract method (implement in subclass)."""
         raise NotImplementedError("method `close` must be implemented in the subclass")  # pragma: no cover
 
+    cpdef object flush_trader(self, TraderId trader_id):
+        raise NotImplementedError("method flush_trader must be implemented in the subclass")
+
+    cpdef list traders(self):
+        raise NotImplementedError("method traders must be implemented in the subclass")
+
     cpdef void flush(self):
         """Abstract method (implement in subclass)."""
         raise NotImplementedError("method `flush` must be implemented in the subclass")  # pragma: no cover

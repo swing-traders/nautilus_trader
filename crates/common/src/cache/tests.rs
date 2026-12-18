@@ -509,7 +509,7 @@ fn test_cache_positions_without_persisted_oms_remains_unspecified() {
     let position = snapshot_test_position();
     let position_id = position.id;
     let database = SnapshotBlobTestDatabase {
-        positions: AHashMap::from([(position_id, position)]),
+        positions: Mutex::new(AHashMap::from([(position_id, position)])),
         ..Default::default()
     };
     let mut cache = Cache::default();
@@ -529,7 +529,7 @@ fn test_cache_positions_infers_legacy_netting_oms() {
     ));
     let position_id = position.id;
     let database = SnapshotBlobTestDatabase {
-        positions: AHashMap::from([(position_id, position)]),
+        positions: Mutex::new(AHashMap::from([(position_id, position)])),
         ..Default::default()
     };
     let mut cache = Cache::default();
@@ -552,7 +552,7 @@ fn test_cache_positions_skips_malformed_position_oms() {
             ),
             Bytes::from_static(b"invalid"),
         )])),
-        positions: AHashMap::from([(position_id, position)]),
+        positions: Mutex::new(AHashMap::from([(position_id, position)])),
         fail_add: false,
         fail_update_order: false,
         general_error: None,
@@ -7132,7 +7132,7 @@ fn test_python_database_view_retains_direct_and_shared_owners(#[case] shared: bo
 #[derive(Default)]
 struct SnapshotBlobTestDatabase {
     general: Mutex<AHashMap<(TraderId, String), Bytes>>,
-    positions: AHashMap<PositionId, Position>,
+    positions: Mutex<AHashMap<PositionId, Position>>,
     fail_add: bool,
     fail_update_order: bool,
     general_error: Option<&'static str>,
@@ -7144,7 +7144,7 @@ impl SnapshotBlobTestDatabase {
         general.insert((TraderId::from("TESTER-000"), key), value);
         Self {
             general: Mutex::new(general),
-            positions: AHashMap::new(),
+            positions: Mutex::new(AHashMap::new()),
             fail_add: false,
             fail_update_order: false,
             general_error: None,
@@ -7163,7 +7163,7 @@ impl SnapshotBlobTestDatabase {
         let positions = AHashMap::from([(position_id, position)]);
         Self {
             general: Mutex::new(general),
-            positions,
+            positions: Mutex::new(positions),
             fail_add: false,
             fail_update_order: false,
             general_error: None,
@@ -7173,7 +7173,7 @@ impl SnapshotBlobTestDatabase {
     fn fail_add() -> Self {
         Self {
             general: Mutex::default(),
-            positions: AHashMap::new(),
+            positions: Mutex::new(AHashMap::new()),
             fail_add: true,
             fail_update_order: false,
             general_error: None,
@@ -7190,6 +7190,41 @@ impl SnapshotBlobTestDatabase {
 
 #[async_trait::async_trait]
 impl CacheDatabaseAdapter for SnapshotBlobTestDatabase {
+    fn flush_trader(&self, trader_id: &TraderId) -> anyhow::Result<u64> {
+        if let Some(message) = self.general_error {
+            anyhow::bail!("{message}");
+        }
+        let mut general = self.general.lock().unwrap();
+        let mut positions = self.positions.lock().unwrap();
+        let before = general.len() + positions.len();
+        general.retain(|(owner, _), _| owner != trader_id);
+        positions.retain(|_, position| position.trader_id != *trader_id);
+        Ok(u64::try_from(before - general.len() - positions.len())?)
+    }
+
+    fn traders(&self) -> anyhow::Result<Vec<TraderId>> {
+        if let Some(message) = self.general_error {
+            anyhow::bail!("{message}");
+        }
+        let mut owners = self
+            .general
+            .lock()
+            .unwrap()
+            .keys()
+            .map(|(owner, _)| *owner)
+            .collect::<Vec<_>>();
+        owners.extend(
+            self.positions
+                .lock()
+                .unwrap()
+                .values()
+                .map(|position| position.trader_id),
+        );
+        owners.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        owners.dedup();
+        Ok(owners)
+    }
+
     fn trader_id(&self) -> TraderId {
         TraderId::from("TESTER-000")
     }
@@ -7322,7 +7357,7 @@ impl CacheDatabaseAdapter for SnapshotBlobTestDatabase {
     }
 
     async fn load_positions(&self) -> anyhow::Result<AHashMap<PositionId, Position>> {
-        Ok(self.positions.clone())
+        Ok(self.positions.lock().unwrap().clone())
     }
 
     fn load_index_order_position(&self) -> anyhow::Result<AHashMap<ClientOrderId, PositionId>> {
@@ -9591,4 +9626,183 @@ fn test_view_returns_borrowed_when_unfiltered(mut cache: Cache, audusd_sim: Curr
     check_borrow!(position_ids_view, positions);
     check_borrow!(position_open_ids_view, positions_open);
     check_borrow!(position_closed_ids_view, positions_closed);
+}
+
+fn seed_trader_memory(cache: &mut Cache) {
+    cache
+        .general
+        .insert("document".into(), Bytes::from_static(b"memory"));
+    cache.currencies.insert(Ustr::from("USD"), Currency::USD());
+    let instrument = InstrumentAny::CurrencyPair(currency_pair_ethusdt());
+    cache.instruments.insert(instrument.id(), instrument);
+    let synthetic = SyntheticInstrument::default();
+    cache.synthetics.insert(synthetic.id, synthetic);
+    cache.index.orders.insert(ClientOrderId::from("O-001"));
+}
+
+fn assert_trader_memory_empty(cache: &Cache) {
+    assert!(cache.general.is_empty());
+    assert!(cache.books.is_empty());
+    assert!(cache.own_books.is_empty());
+    assert!(cache.quotes.is_empty());
+    assert!(cache.trades.is_empty());
+    assert!(cache.mark_xrates.is_empty());
+    assert!(cache.mark_prices.is_empty());
+    assert!(cache.index_prices.is_empty());
+    assert!(cache.funding_rates.is_empty());
+    assert!(cache.instrument_statuses.is_empty());
+    assert!(cache.bars.is_empty());
+    assert!(cache.accounts.is_empty());
+    assert!(cache.orders.is_empty());
+    assert!(cache.order_lists.is_empty());
+    assert!(cache.positions.is_empty());
+    assert!(cache.position_snapshots.is_empty());
+    assert!(cache.position_snapshot_revisions.is_empty());
+    assert!(cache.greeks.is_empty());
+    assert!(cache.yield_curves.is_empty());
+    assert!(cache.currencies.is_empty());
+    assert!(cache.instruments.is_empty());
+    assert!(cache.synthetics.is_empty());
+    assert!(cache.index.venue_account.is_empty());
+    assert!(cache.index.venue_orders.is_empty());
+    assert!(cache.index.venue_positions.is_empty());
+    assert!(cache.index.venue_order_ids.is_empty());
+    assert!(cache.index.client_order_ids.is_empty());
+    assert!(cache.index.order_position.is_empty());
+    assert!(cache.index.order_strategy.is_empty());
+    assert!(cache.index.order_client.is_empty());
+    assert!(cache.index.position_strategy.is_empty());
+    assert!(cache.index.position_oms.is_empty());
+    assert!(cache.index.position_orders.is_empty());
+    assert!(cache.index.instrument_orders.is_empty());
+    assert!(cache.index.instrument_positions.is_empty());
+    assert!(cache.index.strategy_orders.is_empty());
+    assert!(cache.index.strategy_positions.is_empty());
+    assert!(cache.index.account_orders.is_empty());
+    assert!(cache.index.account_positions.is_empty());
+    assert!(cache.index.exec_algorithm_orders.is_empty());
+    assert!(cache.index.exec_spawn_orders.is_empty());
+    assert!(cache.index.orders.is_empty());
+    assert!(cache.index.orders_active_local.is_empty());
+    assert!(cache.index.orders_open.is_empty());
+    assert!(cache.index.orders_closed.is_empty());
+    assert!(cache.index.orders_emulated.is_empty());
+    assert!(cache.index.orders_inflight.is_empty());
+    assert!(cache.index.orders_pending_cancel.is_empty());
+    assert!(cache.index.positions.is_empty());
+    assert!(cache.index.positions_open.is_empty());
+    assert!(cache.index.positions_closed.is_empty());
+    assert!(cache.index.actors.is_empty());
+    assert!(cache.index.strategies.is_empty());
+    assert!(cache.index.exec_algorithms.is_empty());
+}
+
+#[test]
+fn test_trader_flush_clears_all_memory_and_definitions_without_database() {
+    for drop_instruments_on_reset in [false, true] {
+        let mut cache = Cache::new(
+            Some(CacheConfig {
+                drop_instruments_on_reset,
+                ..Default::default()
+            }),
+            None,
+        );
+        seed_trader_memory(&mut cache);
+        assert_eq!(cache.flush_trader().unwrap(), 0);
+        assert_trader_memory_empty(&cache);
+        assert!(cache.database_view().is_err());
+        cache.add("usable", Bytes::from_static(b"again")).unwrap();
+        assert_eq!(
+            cache.get("usable").unwrap(),
+            Some(&Bytes::from_static(b"again"))
+        );
+    }
+}
+#[test]
+fn test_trader_view_is_storage_only_and_other_owner_flush_keeps_memory() {
+    let own = TraderId::from("TESTER-000");
+    let other = TraderId::from("OTHER-001");
+    let database = SnapshotBlobTestDatabase::default();
+    database
+        .general
+        .lock()
+        .unwrap()
+        .insert((other, "document".into()), Bytes::from_static(b"\x00\xff"));
+    let mut cache = Cache::new(None, Some(Box::new(database)));
+    seed_trader_memory(&mut cache);
+    let mut view = cache.database_view().unwrap();
+    assert_eq!(view.traders().unwrap(), vec![other]);
+    assert_eq!(view.flush_trader(&other).unwrap(), 1);
+    assert!(view.traders().unwrap().is_empty());
+    assert!(cache.general.contains_key("document"));
+    assert!(!cache.instruments.is_empty());
+    assert_eq!(
+        cache.database_view().unwrap().flush_trader(&own).unwrap(),
+        0
+    );
+    assert_trader_memory_empty(&cache);
+}
+#[test]
+fn test_trader_flush_acknowledges_storage_and_keeps_connection_usable() {
+    let database = SnapshotBlobTestDatabase::default();
+    database
+        .add("stored".into(), Bytes::from_static(b"value"))
+        .unwrap();
+    let mut cache = Cache::new(None, Some(Box::new(database)));
+    seed_trader_memory(&mut cache);
+    assert_eq!(cache.flush_trader().unwrap(), 1);
+    assert_trader_memory_empty(&cache);
+    cache.add("later", Bytes::from_static(b"value")).unwrap();
+    assert_eq!(
+        cache.database_view().unwrap().traders().unwrap(),
+        vec![TraderId::from("TESTER-000")]
+    );
+    assert_eq!(cache.flush_trader().unwrap(), 1);
+    cache.dispose();
+    assert_eq!(
+        cache.flush_trader().unwrap_err().to_string(),
+        "cache database is closed"
+    );
+    assert_eq!(
+        cache.database_view().unwrap_err().to_string(),
+        "cache database is closed"
+    );
+}
+#[test]
+fn test_trader_flush_and_listing_failures_preserve_memory_and_definitions() {
+    let mut cache = Cache::new(
+        None,
+        Some(Box::new(SnapshotBlobTestDatabase {
+            general_error: Some("flush refused"),
+            ..Default::default()
+        })),
+    );
+    seed_trader_memory(&mut cache);
+    assert_eq!(
+        cache.flush_trader().unwrap_err().to_string(),
+        "flush refused"
+    );
+    assert_eq!(
+        cache
+            .database_view()
+            .unwrap()
+            .traders()
+            .unwrap_err()
+            .to_string(),
+        "flush refused"
+    );
+    assert_eq!(
+        cache
+            .database_view()
+            .unwrap()
+            .flush_trader(&TraderId::from("TESTER-000"))
+            .unwrap_err()
+            .to_string(),
+        "flush refused"
+    );
+    assert_eq!(cache.general["document"], Bytes::from_static(b"memory"));
+    assert!(!cache.currencies.is_empty());
+    assert!(!cache.instruments.is_empty());
+    assert!(!cache.synthetics.is_empty());
+    assert!(!cache.index.orders.is_empty());
 }

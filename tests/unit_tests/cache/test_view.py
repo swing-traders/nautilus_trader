@@ -141,3 +141,46 @@ def test_view_argument_types_are_checked(shared_caches, value):
         view.load(first, value)
     with pytest.raises((TypeError, ValueError)):
         view.delete(value, "key")
+
+
+def test_trader_view_uses_storage_only_and_preserves_other_owner_memory():
+    first = TraderId("A-001")
+    second = TraderId("B-001")
+    collections = {second: {"currencies": {"USD": b"invalid-definition"}}}
+    database = MockCacheDatabase(first, collections_by_trader=collections)
+    cache = Cache(database=database)
+    view = cache.database_view()
+    assert view.traders() == [second]
+    cache.add("document", b"memory")
+    assert view.traders() == [first, second]
+    assert view.flush_trader(second) == 1
+    assert cache.get("document") == b"memory"
+    database.general.clear()
+    assert view.traders() == []
+    assert view.flush_trader(first) == 0
+    assert cache.get("document") is None
+    cache.add("later", b"value")
+    assert view.traders() == [first]
+    assert all(isinstance(owner, TraderId) for owner in view.traders())
+    result = view.traders()
+    result.clear()
+    assert view.traders() == [first]
+
+
+@pytest.mark.parametrize("target", [None, "A-001", 1, b"A-001"])
+def test_trader_flush_rejects_untyped_targets(shared_caches, target):
+    cache, _, _, _ = shared_caches
+    with pytest.raises((TypeError, ValueError)):
+        cache.database_view().flush_trader(target)
+
+
+def test_trader_listing_failure_never_falls_back_to_memory():
+    class FailingDatabase(MockCacheDatabase):
+        def traders(self):
+            raise RuntimeError("trader listing refused")
+
+    cache = Cache(database=FailingDatabase())
+    cache.add("document", b"memory")
+    with pytest.raises(RuntimeError, match="trader listing refused"):
+        cache.database_view().traders()
+    assert cache.get("document") == b"memory"

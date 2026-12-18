@@ -265,6 +265,10 @@ pub enum DatabaseOperation {
         full_key: String,
         reply: SyncSender<anyhow::Result<u64>>,
     },
+    FlushTrader {
+        trader_id: TraderId,
+        reply: SyncSender<anyhow::Result<u64>>,
+    },
     Flush(SyncSender<()>),
     Close,
 }
@@ -485,7 +489,114 @@ fn general_delete_pipeline(full_key: &str) -> Pipeline {
     pipeline
 }
 
+#[async_trait::async_trait]
+trait TraderFlushConnection: Send {
+    async fn trader_keys(&mut self, pattern: String) -> anyhow::Result<Vec<String>>;
+    async fn delete_trader_keys(&mut self, keys: &[String]) -> anyhow::Result<u64>;
+}
+
+async fn flush_trader_on(
+    connection: &mut impl TraderFlushConnection,
+    trader_id: &TraderId,
+) -> anyhow::Result<u64> {
+    let prefix = format!("trader-{trader_id}:");
+    let pattern = format!("{}*", escape_general_namespace(&prefix));
+    let mut keys = connection.trader_keys(pattern).await.map_err(|error| {
+        error.context(format!(
+            "failed to flush trader {trader_id} after 0 acknowledged keys"
+        ))
+    })?;
+    keys.sort();
+    keys.dedup();
+    let mut deleted = 0_u64;
+    for batch in keys.chunks(256) {
+        let count = connection
+            .delete_trader_keys(batch)
+            .await
+            .map_err(|error| {
+                error.context(format!(
+                    "failed to flush trader {trader_id} after {deleted} acknowledged keys"
+                ))
+            })?;
+        deleted = deleted.checked_add(count).ok_or_else(|| {
+            anyhow::anyhow!(
+                "flush trader {trader_id} count overflow after {deleted} acknowledged keys"
+            )
+        })?;
+    }
+    Ok(deleted)
+}
+
+async fn traders_on(
+    con: &mut (impl redis::aio::ConnectionLike + Send),
+) -> anyhow::Result<Vec<TraderId>> {
+    let physical_keys = DatabaseQueries::scan_keys(con, "trader-*".to_string()).await?;
+    let mut traders = Vec::new();
+    for physical in physical_keys {
+        if let Some(remainder) = physical.strip_prefix("trader-")
+            && let Some((owner, _)) = remainder.split_once(':')
+            && let Ok(owner) = TraderId::new_checked(owner)
+        {
+            traders.push(owner);
+        }
+    }
+    traders.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+    traders.dedup();
+    Ok(traders)
+}
+
+fn trader_delete_pipeline(keys: &[String]) -> Pipeline {
+    let mut pipeline = redis::pipe();
+    pipeline.del(keys);
+    pipeline
+}
+
 impl RedisCacheDatabase {
+    fn require_trader_prefix(config: &CacheConfig) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            config.use_trader_prefix,
+            "Redis trader flush and listing require use_trader_prefix=True"
+        );
+        Ok(())
+    }
+
+    /// Deletes the target trader's keys after this writer's preceding commands.
+    ///
+    /// # Errors
+    ///
+    /// Returns unsupported-profile, delivery or acknowledgement errors.
+    pub fn flush_trader(&self, trader_id: &TraderId) -> anyhow::Result<u64> {
+        Self::require_trader_prefix(&self.config)?;
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(DatabaseCommand {
+                op_type: DatabaseOperation::FlushTrader {
+                    trader_id: *trader_id,
+                    reply,
+                },
+                key: None,
+                payload: None,
+            })
+            .map_err(|error| anyhow::anyhow!("{FAILED_TX_CHANNEL}: {error}"))?;
+        blocking_recv(&rx)
+            .map_err(|error| anyhow::anyhow!("flush_trader channel closed: {error}"))?
+    }
+
+    /// Lists sorted unique owners stated by stored trader-prefixed keys.
+    ///
+    /// # Errors
+    ///
+    /// Returns unsupported-profile, scan or acknowledgement errors.
+    pub fn traders(&self) -> anyhow::Result<Vec<TraderId>> {
+        Self::require_trader_prefix(&self.config)?;
+        let mut con = self.con.clone();
+        let (reply, rx) = mpsc::sync_channel(1);
+        get_runtime().spawn(async move {
+            let _ = reply.send(traders_on(&mut con).await);
+        });
+        blocking_recv(&rx).map_err(|error| anyhow::anyhow!("traders channel closed: {error}"))?
+    }
+
     fn require_host_profile(config: &CacheConfig) -> anyhow::Result<()> {
         anyhow::ensure!(
             config.use_trader_prefix && !config.use_instance_id,
@@ -1049,7 +1160,9 @@ async fn handle_command(
 
     match cmd.op_type {
         DatabaseOperation::Close => writer.closing = true,
-        DatabaseOperation::Flush(_) | DatabaseOperation::DeleteGeneral { .. } => {
+        DatabaseOperation::Flush(_)
+        | DatabaseOperation::DeleteGeneral { .. }
+        | DatabaseOperation::FlushTrader { .. } => {
             buffer.push_back(cmd);
             writer.drain_buffer(buffer).await;
         }
@@ -1170,6 +1283,7 @@ impl CacheWriter {
                 Op::IndexOrder { .. } => self.index_order(id),
                 Op::DeleteGeneral { .. } => self.delete_general(id).await,
                 Op::Flush(_) => self.flush(id).await,
+                Op::FlushTrader { .. } => self.flush_trader(id).await,
             }
         }
         self.delivered();
@@ -1329,6 +1443,23 @@ impl CacheWriter {
         let _ = reply.send(deleted.map(|(count,)| count).map_err(Into::into));
     }
 
+    async fn flush_trader(&mut self, id: i64) {
+        let trader_id = match self.held.ops.get(&id) {
+            Some(Op::FlushTrader { trader_id, .. }) => *trader_id,
+            _ => panic!("held op {id} is not a trader flush"),
+        };
+        let result = flush_trader_on(self, &trader_id).await;
+        let Some(Op::FlushTrader { reply, .. }) = self.held.remove(id) else {
+            panic!("held op {id} is not a trader flush");
+        };
+        if result.is_ok() {
+            self.delivered();
+        } else {
+            self.failed();
+        }
+        let _ = reply.send(result);
+    }
+
     async fn flush(&mut self, id: i64) {
         let mut pipe = redis::pipe();
         pipe.cmd(REDIS_FLUSHDB);
@@ -1453,6 +1584,56 @@ impl CacheWriter {
                 }
             }
         }
+    }
+}
+
+struct WriterScanConnection<'a>(&'a mut CacheWriter);
+
+impl redis::aio::ConnectionLike for WriterScanConnection<'_> {
+    fn req_packed_command<'a>(
+        &'a mut self,
+        command: &'a redis::Cmd,
+    ) -> redis::RedisFuture<'a, redis::Value> {
+        Box::pin(async move {
+            let mut pipeline = redis::pipe();
+            pipeline.add_command(command.clone());
+            let (value,) = self.0.until_answered::<(redis::Value,)>(pipeline).await?;
+            Ok(value)
+        })
+    }
+
+    fn req_packed_commands<'a>(
+        &'a mut self,
+        pipeline: &'a Pipeline,
+        offset: usize,
+        count: usize,
+    ) -> redis::RedisFuture<'a, Vec<redis::Value>> {
+        Box::pin(async move {
+            let mut con = self.0.connected().await?;
+            self.0
+                .draining(redis::aio::ConnectionLike::req_packed_commands(
+                    &mut con, pipeline, offset, count,
+                ))
+                .await
+        })
+    }
+
+    fn get_db(&self) -> i64 {
+        0
+    }
+}
+
+#[async_trait::async_trait]
+impl TraderFlushConnection for CacheWriter {
+    async fn trader_keys(&mut self, pattern: String) -> anyhow::Result<Vec<String>> {
+        DatabaseQueries::scan_keys(&mut WriterScanConnection(self), pattern).await
+    }
+
+    async fn delete_trader_keys(&mut self, keys: &[String]) -> anyhow::Result<u64> {
+        let (count,) = self
+            .until_answered::<(u64,)>(trader_delete_pipeline(keys))
+            .await?;
+        Ok(count)
     }
 }
 
@@ -1647,6 +1828,10 @@ enum Op {
         key: String,
         reply: SyncSender<anyhow::Result<u64>>,
     },
+    FlushTrader {
+        trader_id: TraderId,
+        reply: SyncSender<anyhow::Result<u64>>,
+    },
     Flush(SyncSender<()>),
 }
 
@@ -1727,6 +1912,10 @@ impl Held {
                 self.push(Op::DeleteGeneral { key, reply }, coalesce);
                 return;
             }
+            DatabaseOperation::FlushTrader { trader_id, reply } => {
+                self.push(Op::FlushTrader { trader_id, reply }, coalesce);
+                return;
+            }
             DatabaseOperation::Flush(reply_tx) => {
                 self.push(Op::Flush(reply_tx), coalesce);
                 return;
@@ -1802,6 +1991,7 @@ impl Held {
                 }
             }
             DatabaseOperation::DeleteGeneral { .. }
+            | DatabaseOperation::FlushTrader { .. }
             | DatabaseOperation::Flush(_)
             | DatabaseOperation::Close => {
                 unreachable!("handled before the key is read")
@@ -1830,6 +2020,10 @@ impl Held {
     /// Holds `op` as `id`, recording what it reads. When `coalesce`, a replacing write drops the
     /// earlier write to its target unless an op between them reads that target.
     fn insert(&mut self, id: i64, op: Op, coalesce: bool) {
+        if matches!(&op, Op::FlushTrader { .. }) {
+            self.latest.clear();
+            self.read.clear();
+        }
         if let Op::Write(write) = &op
             && let Some(target) = write.target()
         {
@@ -1857,7 +2051,7 @@ impl Held {
                 std::iter::once(key.clone()).chain(indexes).collect()
             }
             Op::DeleteGeneral { key, .. } => vec![key.clone()],
-            Op::Write(_) | Op::Flush(_) => Vec::new(),
+            Op::Write(_) | Op::Flush(_) | Op::FlushTrader { .. } => Vec::new(),
         }
     }
 
@@ -2303,6 +2497,14 @@ impl CacheDatabaseFactory for RedisCacheConfig {
 
 #[async_trait::async_trait]
 impl CacheDatabaseAdapter for RedisCacheDatabaseAdapter {
+    fn flush_trader(&self, trader_id: &TraderId) -> anyhow::Result<u64> {
+        self.database.flush_trader(trader_id)
+    }
+
+    fn traders(&self) -> anyhow::Result<Vec<TraderId>> {
+        self.database.traders()
+    }
+
     fn trader_id(&self) -> TraderId {
         self.database.trader_id
     }
@@ -4341,5 +4543,795 @@ mod serial_tests {
 
         assert!(!closed_while_paused);
         assert_eq!(stored, 10_000);
+    }
+}
+
+#[cfg(test)]
+mod trader_tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+
+    #[derive(Default)]
+    struct ConnectionDouble {
+        keys: BTreeMap<String, Vec<u8>>,
+        commands: Vec<Vec<String>>,
+        pages: VecDeque<(u64, Vec<String>)>,
+        scan_complete: bool,
+        fail_scan: bool,
+        fail_delete: Option<usize>,
+        deletes: usize,
+        lost_reply: bool,
+    }
+    impl ConnectionDouble {
+        fn parse(cursor: &mut std::io::Cursor<Vec<u8>>) -> Vec<String> {
+            let redis::Value::Array(values) = redis::Parser::new().parse_value(cursor).unwrap()
+            else {
+                panic!("expected command");
+            };
+            values
+                .into_iter()
+                .map(|value| {
+                    let redis::Value::BulkString(bytes) = value else {
+                        panic!("expected argument");
+                    };
+                    String::from_utf8(bytes).unwrap()
+                })
+                .collect()
+        }
+        fn verify_command(args: &[String], scan_complete: bool) {
+            match args[0].as_str() {
+                "SCAN" => assert_eq!(&args[4..], &["COUNT", "5000"]),
+                "DEL" => {
+                    assert!(scan_complete);
+                    assert!(args.len() <= 257);
+                }
+                other => panic!("flush/list must not issue {other}"),
+            }
+        }
+        fn execute(&mut self, args: &[String]) -> redis::RedisResult<redis::Value> {
+            Self::verify_command(args, self.scan_complete);
+            self.commands.push(args.to_vec());
+            match args[0].as_str() {
+                "SCAN" => {
+                    if self.fail_scan {
+                        return Err((redis::ErrorKind::Client, "scan refused").into());
+                    }
+                    let (cursor, keys) = if let Some(page) = self.pages.pop_front() {
+                        page
+                    } else {
+                        let mut literal = String::new();
+                        let mut chars = args[3].strip_suffix('*').unwrap().chars();
+                        while let Some(ch) = chars.next() {
+                            literal.push(if ch == '\\' {
+                                chars.next().unwrap()
+                            } else {
+                                ch
+                            });
+                        }
+                        (
+                            0,
+                            self.keys
+                                .keys()
+                                .filter(|key| key.starts_with(&literal))
+                                .cloned()
+                                .collect(),
+                        )
+                    };
+                    self.scan_complete = cursor == 0;
+                    Ok(redis::Value::Array(vec![
+                        redis::Value::BulkString(cursor.to_string().into_bytes()),
+                        redis::Value::Array(
+                            keys.into_iter()
+                                .map(|key| redis::Value::BulkString(key.into_bytes()))
+                                .collect(),
+                        ),
+                    ]))
+                }
+                "DEL" => {
+                    self.deletes += 1;
+                    if self.fail_delete == Some(self.deletes) {
+                        return Err((redis::ErrorKind::Client, "delete refused").into());
+                    }
+                    let count = args[1..]
+                        .iter()
+                        .filter(|key| self.keys.remove(*key).is_some())
+                        .count();
+                    if self.lost_reply {
+                        self.lost_reply = false;
+                        return Ok(redis::Value::Int(0));
+                    }
+                    Ok(redis::Value::Int(i64::try_from(count).unwrap()))
+                }
+                other => Err((
+                    redis::ErrorKind::Client,
+                    "unexpected command",
+                    other.to_string(),
+                )
+                    .into()),
+            }
+        }
+    }
+    impl redis::aio::ConnectionLike for ConnectionDouble {
+        fn req_packed_command<'a>(
+            &'a mut self,
+            command: &'a redis::Cmd,
+        ) -> redis::RedisFuture<'a, redis::Value> {
+            let args = Self::parse(&mut std::io::Cursor::new(command.get_packed_command()));
+            Box::pin(std::future::ready(self.execute(&args)))
+        }
+        fn req_packed_commands<'a>(
+            &'a mut self,
+            pipeline: &'a Pipeline,
+            offset: usize,
+            count: usize,
+        ) -> redis::RedisFuture<'a, Vec<redis::Value>> {
+            assert_eq!(offset, 0);
+            let mut cursor = std::io::Cursor::new(pipeline.get_packed_pipeline());
+            let values = (0..count)
+                .map(|_| {
+                    let args = Self::parse(&mut cursor);
+                    self.execute(&args)
+                })
+                .collect();
+            Box::pin(std::future::ready(values))
+        }
+        fn get_db(&self) -> i64 {
+            0
+        }
+    }
+    #[async_trait::async_trait]
+    impl TraderFlushConnection for ConnectionDouble {
+        async fn trader_keys(&mut self, pattern: String) -> anyhow::Result<Vec<String>> {
+            DatabaseQueries::scan_keys(self, pattern).await
+        }
+        async fn delete_trader_keys(&mut self, keys: &[String]) -> anyhow::Result<u64> {
+            let (count,) = trader_delete_pipeline(keys)
+                .query_async::<(u64,)>(self)
+                .await?;
+            Ok(count)
+        }
+    }
+    const SUFFIXES: &[&str] = &[
+        "general:key",
+        "currencies:USD",
+        "instruments:X",
+        "synthetics:X",
+        "accounts:X",
+        "orders:X",
+        "positions:X",
+        "actors:X:state",
+        "strategies:X:state",
+        "snapshots:orders:X",
+        "snapshots:positions:X",
+        "health:heartbeat",
+        "custom:00000000000000000001:id",
+        "index:order_ids",
+        "index:orders",
+        "index:orders_open",
+        "index:orders_closed",
+        "index:orders_emulated",
+        "index:orders_inflight",
+        "index:order_position",
+        "index:order_client",
+        "index:positions",
+        "index:positions_open",
+        "index:positions_closed",
+        "instance-one:orders:X",
+        "instance-two:future:X",
+        "future:opaque",
+    ];
+
+    #[tokio::test]
+    async fn every_collection_index_snapshot_and_instance_is_discovered_and_flushed() {
+        for suffix in SUFFIXES {
+            let mut con = ConnectionDouble::default();
+            con.keys
+                .insert(format!("trader-A-001:{suffix}"), vec![0, 255]);
+            con.keys
+                .insert(format!("trader-B-001:{suffix}"), b"second".to_vec());
+            let before = con.keys.clone();
+            assert_eq!(
+                traders_on(&mut con).await.unwrap(),
+                vec![TraderId::from("A-001"), TraderId::from("B-001")]
+            );
+            assert_eq!(
+                flush_trader_on(&mut con, &TraderId::from("A-001"))
+                    .await
+                    .unwrap(),
+                1
+            );
+            assert_eq!(
+                con.keys[&format!("trader-B-001:{suffix}")],
+                before[&format!("trader-B-001:{suffix}")]
+            );
+            assert_eq!(
+                traders_on(&mut con).await.unwrap(),
+                vec![TraderId::from("B-001")]
+            );
+        }
+    }
+    #[tokio::test]
+    async fn literal_prefix_and_stored_owner_boundary_preserve_other_traders() {
+        let mut con = ConnectionDouble::default();
+        for key in [
+            "trader-A-001:key",
+            "trader-A-001-extra:key",
+            "trader-B-001:key",
+            "trader-A-001:orders:future:owner-001",
+            "outside",
+            "trader-invalid:key",
+            "trader-A-001",
+            "trader-:key",
+        ] {
+            con.keys.insert(key.into(), vec![255]);
+        }
+        assert_eq!(
+            traders_on(&mut con).await.unwrap(),
+            vec![
+                TraderId::from("A-001"),
+                TraderId::from("A-001-extra"),
+                TraderId::from("B-001")
+            ]
+        );
+        assert_eq!(
+            flush_trader_on(&mut con, &TraderId::from("A-001"))
+                .await
+                .unwrap(),
+            2
+        );
+        assert!(con.keys.contains_key("trader-A-001-extra:key"));
+        assert!(con.keys.contains_key("outside"));
+        let owner = TraderId::from("desk[a]*?\\-001");
+        con.keys.insert(format!("trader-{owner}:key"), Vec::new());
+        assert_eq!(flush_trader_on(&mut con, &owner).await.unwrap(), 1);
+        assert!(
+            con.commands
+                .iter()
+                .any(|args| args[0] == "SCAN" && args[3] == r"trader-desk\[a\]\*\?\\-001:*")
+        );
+    }
+    #[tokio::test]
+    async fn scan_finishes_before_sorted_deduplicated_batched_deletes() {
+        let mut con = ConnectionDouble::default();
+        let keys = (0..600)
+            .map(|i| format!("trader-A-001:future:{i:04}"))
+            .collect::<Vec<_>>();
+        for key in &keys {
+            con.keys.insert(key.clone(), vec![255]);
+        }
+        con.pages = VecDeque::from([
+            (7, keys[..300].to_vec()),
+            (9, Vec::new()),
+            (0, keys.clone()),
+        ]);
+        assert_eq!(
+            flush_trader_on(&mut con, &TraderId::from("A-001"))
+                .await
+                .unwrap(),
+            600
+        );
+        assert_eq!(
+            con.commands
+                .iter()
+                .map(|args| args[0].as_str())
+                .collect::<Vec<_>>(),
+            vec!["SCAN", "SCAN", "SCAN", "DEL", "DEL", "DEL"]
+        );
+        assert_eq!(con.commands[3].len(), 257);
+        assert_eq!(con.commands[4].len(), 257);
+        assert_eq!(con.commands[5].len(), 89);
+        assert!(con.keys.is_empty());
+        assert_eq!(
+            flush_trader_on(&mut con, &TraderId::from("A-001"))
+                .await
+                .unwrap(),
+            0
+        );
+        assert!(traders_on(&mut con).await.unwrap().is_empty());
+    }
+    #[tokio::test]
+    async fn failed_scans_and_batches_report_target_and_acknowledged_progress() {
+        for fail in [0, 1, 2] {
+            let mut con = ConnectionDouble::default();
+            for i in 0..300 {
+                con.keys.insert(format!("trader-A-001:key{i}"), vec![255]);
+            }
+            if fail == 0 {
+                con.fail_scan = true;
+            } else {
+                con.fail_delete = Some(fail);
+            }
+            let error = flush_trader_on(&mut con, &TraderId::from("A-001"))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("A-001"));
+            assert!(error.contains(if fail == 2 {
+                "256 acknowledged"
+            } else {
+                "0 acknowledged"
+            }));
+            assert_eq!(con.keys.len(), if fail == 2 { 44 } else { 300 });
+        }
+        let mut con = ConnectionDouble {
+            fail_scan: true,
+            ..Default::default()
+        };
+        assert!(traders_on(&mut con).await.is_err());
+    }
+    #[tokio::test]
+    async fn a_retried_lost_delete_reply_can_acknowledge_zero() {
+        let mut con = ConnectionDouble {
+            lost_reply: true,
+            ..Default::default()
+        };
+        con.keys.insert("trader-A-001:key".into(), Vec::new());
+        assert_eq!(
+            flush_trader_on(&mut con, &TraderId::from("A-001"))
+                .await
+                .unwrap(),
+            0
+        );
+        assert!(con.keys.is_empty());
+    }
+    #[test]
+    fn flush_barriers_preserve_sets_appends_and_indexes_through_compaction() {
+        for compact in [false, true] {
+            for target in ["A-001", "OTHER-001"] {
+                for kind in [0, 1, 2] {
+                    let mut held = Held::new("trader-A-001".into());
+                    let key = "trader-A-001:key".to_string();
+                    let make = |value| match kind {
+                        0 => Write::Set {
+                            key: key.clone(),
+                            value,
+                        },
+                        1 => Write::Append {
+                            key: key.clone(),
+                            value,
+                            if_exists: false,
+                            unique: false,
+                        },
+                        _ => Write::SetField {
+                            key: key.clone(),
+                            field: Bytes::from_static(b"same"),
+                            value,
+                        },
+                    };
+                    held.push(Op::Write(make(Bytes::from_static(b"old"))), true);
+                    let (reply, rx) = mpsc::sync_channel(1);
+                    held.push(
+                        Op::FlushTrader {
+                            trader_id: TraderId::from(target),
+                            reply,
+                        },
+                        true,
+                    );
+                    held.push(Op::Write(make(Bytes::from_static(b"new"))), true);
+                    if compact {
+                        held.compact();
+                    }
+                    assert_eq!(held.ops.len(), 3);
+                    assert!(matches!(held.ops.get(&0), Some(Op::Write(_))));
+                    assert!(
+                        matches!(held.ops.get(&1), Some(Op::FlushTrader { trader_id, .. }) if trader_id.as_str() == target)
+                    );
+                    assert!(matches!(held.ops.get(&2), Some(Op::Write(_))));
+                    drop(held);
+                    assert!(rx.recv().is_err());
+                }
+            }
+        }
+    }
+    #[test]
+    fn unsupported_prefix_profile_refuses_before_commands_or_memory_can_change() {
+        let config = CacheConfig {
+            use_trader_prefix: false,
+            ..Default::default()
+        };
+        let con = ConnectionDouble::default();
+        assert!(RedisCacheDatabase::require_trader_prefix(&config).is_err());
+        assert!(con.commands.is_empty());
+        assert!(con.keys.is_empty());
+        for instance in [false, true] {
+            assert!(
+                RedisCacheDatabase::require_trader_prefix(&CacheConfig {
+                    use_instance_id: instance,
+                    ..Default::default()
+                })
+                .is_ok()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn close_behind_a_pending_flush_retains_it_until_acknowledgement() {
+        let (state, _) = WriterState::new();
+        let (_, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_, counts) = tokio::sync::mpsc::unbounded_channel();
+        let mut writer = CacheWriter::new(
+            rx,
+            counts,
+            "trader-A-001".into(),
+            SerializationEncoding::MsgPack,
+            RedisCacheConfig::default(),
+            state,
+        )
+        .unwrap();
+        let (reply, result) = mpsc::sync_channel(1);
+        writer.held.push(
+            Op::FlushTrader {
+                trader_id: TraderId::from("A-001"),
+                reply,
+            },
+            true,
+        );
+        handle_command(
+            &mut writer,
+            Some(DatabaseCommand {
+                op_type: DatabaseOperation::Close,
+                key: None,
+                payload: None,
+            }),
+            &mut VecDeque::new(),
+            Duration::ZERO,
+        )
+        .await;
+        assert!(writer.closing);
+        assert_eq!(writer.held.len(), 1);
+        assert!(writer.connection.is_none());
+        let Some(Op::FlushTrader { reply, .. }) = writer.held.remove(0) else {
+            panic!("flush lost during close");
+        };
+        reply
+            .send(Err(anyhow::anyhow!("terminal delivery failure")))
+            .unwrap();
+        assert!(result.recv().unwrap().is_err());
+    }
+    fn profile_reader_peer() -> (u16, std::thread::JoinHandle<()>) {
+        use std::{io::Write, net::TcpListener};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let peer = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut parser = redis::Parser::new();
+            loop {
+                let redis::Value::Array(values) = parser.parse_value(&mut stream).unwrap() else {
+                    panic!("expected command");
+                };
+                let args = values
+                    .into_iter()
+                    .map(|value| {
+                        let redis::Value::BulkString(bytes) = value else {
+                            panic!("expected argument");
+                        };
+                        String::from_utf8(bytes).unwrap()
+                    })
+                    .collect::<Vec<_>>();
+                let response = match args[0].as_str() {
+                    "CLIENT" | "SELECT" => "+OK\r\n".to_string(),
+                    "PING" => "+PONG\r\n".to_string(),
+                    "INFO" => {
+                        let info = "redis_version:7.2.0\r\n";
+                        format!("{}{}\r\n{info}\r\n", '$', info.len())
+                    }
+                    command => panic!("prefix refusal must not issue {command}"),
+                };
+                stream.write_all(response.as_bytes()).unwrap();
+                if args[0] == "INFO" {
+                    break;
+                }
+            }
+        });
+        (port, peer)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn prefix_refusal_reaches_cache_and_view_before_storage_or_memory_changes() {
+        let (port, peer) = profile_reader_peer();
+        let con = create_redis_connection(
+            CACHE_READ,
+            &RedisCacheConfig {
+                port: Some(port),
+                connection_timeout: 1,
+                response_timeout: 1,
+                number_of_retries: 0,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let (writer, _) = WriterState::new();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let database = RedisCacheDatabaseAdapter {
+            database: RedisCacheDatabase {
+                con,
+                trader_id: TraderId::from("A-001"),
+                trader_key: "A-001".into(),
+                encoding: SerializationEncoding::MsgPack,
+                bulk_read_batch_size: None,
+                config: CacheConfig {
+                    use_trader_prefix: false,
+                    ..Default::default()
+                },
+                tx,
+                handle: None,
+                writer,
+            },
+        };
+        let mut cache = nautilus_common::cache::Cache::new(None, Some(Box::new(database)));
+        cache
+            .add("document", Bytes::from_static(b"memory"))
+            .unwrap();
+        cache
+            .add_currency(nautilus_model::types::Currency::USD())
+            .unwrap();
+        while rx.try_recv().is_ok() {}
+        assert!(
+            cache
+                .flush_trader()
+                .unwrap_err()
+                .to_string()
+                .contains("use_trader_prefix")
+        );
+        assert!(
+            cache
+                .database_view()
+                .unwrap()
+                .traders()
+                .unwrap_err()
+                .to_string()
+                .contains("use_trader_prefix")
+        );
+        assert!(
+            cache
+                .database_view()
+                .unwrap()
+                .flush_trader(&TraderId::from("B-001"))
+                .unwrap_err()
+                .to_string()
+                .contains("use_trader_prefix")
+        );
+        assert!(cache.get("document").unwrap().is_some());
+        assert!(cache.currency(&ustr::Ustr::from("USD")).is_some());
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+        peer.join().unwrap();
+    }
+    fn resp_bulk(value: &str) -> String {
+        format!("{}{}\r\n{value}\r\n", '$', value.len())
+    }
+
+    struct RetryPeer {
+        keys: BTreeMap<String, String>,
+        commands: Vec<Vec<String>>,
+        queued: Vec<(String, String)>,
+        transaction: bool,
+        executions: usize,
+        deletes: usize,
+        lose_at: &'static str,
+        lost: bool,
+        client_id: i64,
+        target: TraderId,
+    }
+    impl RetryPeer {
+        fn answer(&mut self, args: &[String]) -> Option<String> {
+            self.commands.push(args.to_vec());
+            let response = match args[0].as_str() {
+                "CLIENT" if args[1] == "ID" => format!(":{}\r\n", self.client_id),
+                "CLIENT" if args[1] == "KILL" => ":1\r\n".into(),
+                "CLIENT" | "SELECT" => "+OK\r\n".into(),
+                "PING" => "+PONG\r\n".into(),
+                "INFO" => resp_bulk("redis_version:7.2.0\r\nrun_id:unit-test-run\r\n"),
+                "MULTI" => {
+                    self.transaction = true;
+                    "+OK\r\n".into()
+                }
+                "SET" => {
+                    assert!(self.transaction);
+                    self.queued.push((args[1].clone(), args[2].clone()));
+                    "+QUEUED\r\n".into()
+                }
+                "EXEC" => {
+                    self.transaction = false;
+                    self.executions += 1;
+                    let count = self.queued.len();
+                    for (key, value) in self.queued.drain(..) {
+                        self.keys.insert(key, value);
+                    }
+                    format!("*{count}\r\n{}", "+OK\r\n".repeat(count))
+                }
+                "SCAN" => {
+                    assert_eq!(args[3], format!("trader-{}:*", self.target));
+                    let prefix = args[3].strip_suffix('*').unwrap();
+                    let keys = self
+                        .keys
+                        .keys()
+                        .filter(|key| key.starts_with(prefix))
+                        .collect::<Vec<_>>();
+                    format!(
+                        "*2\r\n{}1\r\n0\r\n*{}\r\n{}",
+                        '$',
+                        keys.len(),
+                        keys.iter().map(|key| resp_bulk(key)).collect::<String>()
+                    )
+                }
+                "DEL" => {
+                    if self.deletes == 0 {
+                        assert_eq!(self.keys["trader-A-001:general:key"], "old");
+                    }
+                    self.deletes += 1;
+                    let count = args[1..]
+                        .iter()
+                        .filter(|key| self.keys.remove(*key).is_some())
+                        .count();
+                    format!(":{count}\r\n")
+                }
+                other => panic!("unexpected writer command {other}"),
+            };
+            if !self.lost && args[0] == self.lose_at {
+                self.lost = true;
+                None
+            } else {
+                Some(response)
+            }
+        }
+    }
+    fn retry_peer(
+        lose_at: &'static str,
+        target: TraderId,
+    ) -> (u16, std::thread::JoinHandle<RetryPeer>) {
+        use std::{io::Write, net::TcpListener};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let peer = std::thread::spawn(move || {
+            let mut peer = RetryPeer {
+                keys: BTreeMap::from([("trader-B-001:general:key".into(), "second".into())]),
+                commands: Vec::new(),
+                queued: Vec::new(),
+                transaction: false,
+                executions: 0,
+                deletes: 0,
+                lose_at,
+                lost: false,
+                client_id: 0,
+                target,
+            };
+            for client_id in 1..=2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                peer.client_id = client_id;
+                let mut parser = redis::Parser::new();
+                loop {
+                    let redis::Value::Array(values) = parser.parse_value(&mut stream).unwrap()
+                    else {
+                        panic!("expected command");
+                    };
+                    let args = values
+                        .into_iter()
+                        .map(|value| {
+                            let redis::Value::BulkString(bytes) = value else {
+                                panic!("expected argument");
+                            };
+                            String::from_utf8(bytes).unwrap()
+                        })
+                        .collect::<Vec<_>>();
+                    let Some(response) = peer.answer(&args) else {
+                        break;
+                    };
+                    stream.write_all(response.as_bytes()).unwrap();
+                    if peer.executions == 2 {
+                        return peer;
+                    }
+                }
+            }
+            panic!("writer did not finish after reconnect");
+        });
+        (port, peer)
+    }
+    #[tokio::test(flavor = "multi_thread")]
+    async fn writer_reconnects_and_fences_lost_scan_or_delete_without_coalescing_across_flush() {
+        for lose_at in ["SCAN", "DEL"] {
+            for target in ["A-001", "B-001"] {
+                let owner = TraderId::from(target);
+                let (port, peer) = retry_peer(lose_at, owner);
+                let (state, _) = WriterState::new();
+                let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                let (_count_tx, counts) = tokio::sync::mpsc::unbounded_channel();
+                let mut writer = CacheWriter::new(
+                    rx,
+                    counts,
+                    "trader-A-001".into(),
+                    SerializationEncoding::MsgPack,
+                    RedisCacheConfig {
+                        port: Some(port),
+                        connection_timeout: 1,
+                        response_timeout: 1,
+                        number_of_retries: 0,
+                        exponent_base: 1,
+                        factor: 1,
+                        max_delay: 1,
+                        ..Default::default()
+                    },
+                    state,
+                )
+                .unwrap();
+                let key = "trader-A-001:general:key".to_string();
+                writer.held.push(
+                    Op::Write(Write::Set {
+                        key: key.clone(),
+                        value: Bytes::from_static(b"old"),
+                    }),
+                    true,
+                );
+                let (reply, result) = mpsc::sync_channel(1);
+                writer.held.push(
+                    Op::FlushTrader {
+                        trader_id: owner,
+                        reply,
+                    },
+                    true,
+                );
+                writer.held.push(
+                    Op::Write(Write::Set {
+                        key,
+                        value: Bytes::from_static(b"new"),
+                    }),
+                    true,
+                );
+                writer.held.compact();
+                tokio::time::timeout(Duration::from_secs(8), writer.deliver_held())
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    result.recv().unwrap().unwrap(),
+                    u64::from(lose_at == "SCAN")
+                );
+                assert!(writer.held.ops.is_empty());
+                let peer = peer.join().unwrap();
+                assert_eq!(peer.keys["trader-A-001:general:key"], "new");
+                if target == "A-001" {
+                    assert_eq!(peer.keys["trader-B-001:general:key"], "second");
+                } else {
+                    assert!(!peer.keys.contains_key("trader-B-001:general:key"));
+                }
+                assert_eq!(peer.client_id, 2);
+                assert!(peer.commands.iter().any(|args| args.starts_with(&[
+                    "CLIENT".into(),
+                    "KILL".into(),
+                    "ID".into(),
+                    "1".into()
+                ])));
+            }
+        }
+    }
+
+    struct OverflowConnection;
+    #[async_trait::async_trait]
+    impl TraderFlushConnection for OverflowConnection {
+        async fn trader_keys(&mut self, _pattern: String) -> anyhow::Result<Vec<String>> {
+            Ok((0..257).map(|i| format!("trader-A-001:key{i}")).collect())
+        }
+        async fn delete_trader_keys(&mut self, _keys: &[String]) -> anyhow::Result<u64> {
+            Ok(u64::MAX)
+        }
+    }
+    #[tokio::test]
+    async fn flush_count_overflow_is_an_error_with_acknowledged_progress() {
+        let error = flush_trader_on(&mut OverflowConnection, &TraderId::from("A-001"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("A-001"));
+        assert!(error.contains("overflow"));
+        assert!(error.contains(&u64::MAX.to_string()));
     }
 }

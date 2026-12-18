@@ -60,6 +60,9 @@ cdef class CacheFacade:
         """Abstract method (implement in subclass)."""
         raise NotImplementedError("method `add` must be implemented in the subclass")  # pragma: no cover
 
+    cpdef object flush_trader(self):
+        raise NotImplementedError("method flush_trader must be implemented in the subclass")
+
     cpdef int delete(self, str key) except -1:
         """Delete a general document after backend acknowledgement."""
         raise NotImplementedError("method `delete` must be implemented in the subclass")

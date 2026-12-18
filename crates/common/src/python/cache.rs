@@ -156,6 +156,15 @@ impl PyCache {
             .map_err(to_pyvalue_err)
     }
 
+    #[pyo3(name = "flush_trader")]
+    fn py_flush_trader(&mut self) -> PyResult<u64> {
+        self.0
+            .try_borrow_mut()
+            .map_err(to_pyruntime_err)?
+            .flush_trader()
+            .map_err(to_pyruntime_err)
+    }
+
     #[pyo3(name = "delete")]
     fn py_delete_general(&mut self, key: &str) -> PyResult<u64> {
         self.0
@@ -2763,6 +2772,16 @@ impl Cache {
         PyCacheDatabaseView::direct(py, slf)
     }
 
+    /// Flushes this trader's storage before clearing all local state and definitions.
+    ///
+    /// # Errors
+    ///
+    /// Returns delivery errors or an error if the cache is disposed.
+    #[pyo3(name = "flush_trader")]
+    fn py_flush_trader(&mut self) -> PyResult<u64> {
+        self.flush_trader().map_err(to_pyruntime_err)
+    }
+
     #[pyo3(name = "delete")]
     fn py_delete_general(&mut self, key: &str) -> PyResult<u64> {
         self.delete(key).map_err(to_pyruntime_err)
@@ -2935,5 +2954,43 @@ impl Cache {
             .into_iter()
             .cloned()
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod trader_flush_tests {
+    use super::*;
+
+    fn cache_with_retained_currency() -> Cache {
+        let mut cache = Cache::new(
+            Some(crate::cache::CacheConfig {
+                drop_instruments_on_reset: false,
+                ..Default::default()
+            }),
+            None,
+        );
+        cache.add_currency(Currency::USD()).unwrap();
+        cache
+            .add("document", Bytes::from_static(b"memory"))
+            .unwrap();
+        cache
+    }
+
+    #[test]
+    fn both_python_cache_bindings_clear_retained_definitions_and_general_memory() {
+        let mut direct = cache_with_retained_currency();
+        assert_eq!(direct.py_flush_trader().unwrap(), 0);
+        assert!(direct.currency(&ustr::Ustr::from("USD")).is_none());
+        assert!(direct.get("document").unwrap().is_none());
+        let mut shared = PyCache(Rc::new(RefCell::new(cache_with_retained_currency())));
+        assert_eq!(shared.py_flush_trader().unwrap(), 0);
+        assert!(
+            shared
+                .0
+                .borrow()
+                .currency(&ustr::Ustr::from("USD"))
+                .is_none()
+        );
+        assert!(shared.0.borrow().get("document").unwrap().is_none());
     }
 }

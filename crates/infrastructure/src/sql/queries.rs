@@ -767,7 +767,148 @@ fn load_custom_data_without_identifier_query(trader_id: TraderId) -> CacheOwnedQ
     }
 }
 
+const TRADER_DELETE_STATEMENTS: &[&str] = &[
+    "DELETE FROM public.\"general\" WHERE trader_id=$1",
+    "DELETE FROM public.\"order_position_index\" WHERE trader_id=$1",
+    "DELETE FROM public.\"order_event\" WHERE trader_id=$1",
+    "DELETE FROM public.\"position_event\" WHERE trader_id=$1",
+    "DELETE FROM public.\"order\" WHERE trader_id=$1",
+    "DELETE FROM public.\"position\" WHERE trader_id=$1",
+    "DELETE FROM public.\"account_event\" WHERE trader_id=$1",
+    "DELETE FROM public.\"trade\" WHERE trader_id=$1",
+    "DELETE FROM public.\"quote\" WHERE trader_id=$1",
+    "DELETE FROM public.\"bar\" WHERE trader_id=$1",
+    "DELETE FROM public.\"signal\" WHERE trader_id=$1",
+    "DELETE FROM public.\"custom\" WHERE trader_id=$1",
+    "DELETE FROM public.\"strategy\" WHERE trader_id=$1",
+    "DELETE FROM public.\"client\" WHERE trader_id=$1",
+    "DELETE FROM public.\"account\" WHERE trader_id=$1",
+    "DELETE FROM public.\"instrument\" WHERE trader_id=$1",
+    "DELETE FROM public.\"currency\" WHERE trader_id=$1",
+    "DELETE FROM public.trader WHERE id=$1",
+];
+const TRADER_OWNERS_STATEMENT: &str = r#"SELECT trader_id FROM public."general" UNION ALL SELECT trader_id FROM public."order_position_index" UNION ALL SELECT trader_id FROM public."order_event" UNION ALL SELECT trader_id FROM public."position_event" UNION ALL SELECT trader_id FROM public."order" UNION ALL SELECT trader_id FROM public."position" UNION ALL SELECT trader_id FROM public."account_event" UNION ALL SELECT trader_id FROM public."trade" UNION ALL SELECT trader_id FROM public."quote" UNION ALL SELECT trader_id FROM public."bar" UNION ALL SELECT trader_id FROM public."signal" UNION ALL SELECT trader_id FROM public."custom" UNION ALL SELECT trader_id FROM public."strategy" UNION ALL SELECT trader_id FROM public."client" UNION ALL SELECT trader_id FROM public."account" UNION ALL SELECT trader_id FROM public."instrument" UNION ALL SELECT trader_id FROM public."currency" UNION ALL SELECT id AS trader_id FROM public.trader"#;
+
+#[async_trait::async_trait]
+trait TraderConnection: Send {
+    async fn begin(&mut self) -> anyhow::Result<()>;
+    async fn delete_owned(&mut self, statement: &str, trader_id: &TraderId) -> anyhow::Result<u64>;
+    async fn commit(&mut self) -> anyhow::Result<()>;
+    async fn rollback(&mut self) -> anyhow::Result<()>;
+    async fn owner_ids(&mut self, statement: &str) -> anyhow::Result<Vec<String>>;
+}
+
+struct PostgresTraderConnection {
+    connection: sqlx::pool::PoolConnection<Postgres>,
+}
+
+impl PostgresTraderConnection {
+    async fn acquire(pool: &PgPool) -> anyhow::Result<Self> {
+        let mut connection = Box::pin(pool.acquire()).await?;
+        // A cancelled maintenance operation must never return its transaction to the pool.
+        connection.close_on_drop();
+        Ok(Self { connection })
+    }
+}
+
+#[async_trait::async_trait]
+impl TraderConnection for PostgresTraderConnection {
+    async fn begin(&mut self) -> anyhow::Result<()> {
+        sqlx::query("BEGIN").execute(&mut *self.connection).await?;
+        Ok(())
+    }
+
+    async fn delete_owned(&mut self, statement: &str, trader_id: &TraderId) -> anyhow::Result<u64> {
+        Ok(sqlx::query(sqlx::AssertSqlSafe(statement))
+            .bind(trader_id.as_str())
+            .execute(&mut *self.connection)
+            .await?
+            .rows_affected())
+    }
+
+    async fn commit(&mut self) -> anyhow::Result<()> {
+        sqlx::query("COMMIT").execute(&mut *self.connection).await?;
+        Ok(())
+    }
+
+    async fn rollback(&mut self) -> anyhow::Result<()> {
+        sqlx::query("ROLLBACK")
+            .execute(&mut *self.connection)
+            .await?;
+        Ok(())
+    }
+
+    async fn owner_ids(&mut self, statement: &str) -> anyhow::Result<Vec<String>> {
+        Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(statement))
+            .fetch_all(&mut *self.connection)
+            .await?)
+    }
+}
+
+async fn flush_trader_on(
+    connection: &mut impl TraderConnection,
+    trader_id: &TraderId,
+) -> anyhow::Result<u64> {
+    connection.begin().await?;
+    let result: anyhow::Result<u64> = async {
+        let mut deleted = 0_u64;
+        for statement in TRADER_DELETE_STATEMENTS {
+            deleted = deleted
+                .checked_add(connection.delete_owned(statement, trader_id).await?)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("trader flush removal count overflow for {trader_id}")
+                })?;
+        }
+        connection.commit().await?;
+        Ok(deleted)
+    }
+    .await;
+    if let Err(original) = result {
+        if let Err(error) = connection.rollback().await {
+            anyhow::bail!(
+                "failed to flush trader {trader_id}: {original:#}; rollback failed: {error}"
+            );
+        }
+        return Err(original.context(format!("failed to flush trader {trader_id}")));
+    }
+    result
+}
+
+async fn traders_on(connection: &mut impl TraderConnection) -> anyhow::Result<Vec<TraderId>> {
+    let mut traders = Vec::new();
+    for owner in connection.owner_ids(TRADER_OWNERS_STATEMENT).await? {
+        traders.push(
+            TraderId::new_checked(&owner).map_err(|error| {
+                anyhow::anyhow!("invalid stored trader owner {owner:?}: {error}")
+            })?,
+        );
+    }
+    traders.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+    traders.dedup();
+    Ok(traders)
+}
+
 impl DatabaseQueries {
+    /// Deletes all persisted rows owned by a trader in one transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns acquisition, transaction, deletion, count-overflow or commit errors.
+    pub async fn flush_trader(pool: &PgPool, trader_id: &TraderId) -> anyhow::Result<u64> {
+        let mut connection = PostgresTraderConnection::acquire(pool).await?;
+        flush_trader_on(&mut connection, trader_id).await
+    }
+
+    /// Lists sorted unique owners holding any persisted cache state.
+    ///
+    /// # Errors
+    ///
+    /// Returns acquisition, query or invalid-owner errors.
+    pub async fn traders(pool: &PgPool) -> anyhow::Result<Vec<TraderId>> {
+        let mut connection = PostgresTraderConnection::acquire(pool).await?;
+        traders_on(&mut connection).await
+    }
+
     /// Lists stored owner/key pairs without selecting document values.
     ///
     /// # Errors
@@ -2834,6 +2975,305 @@ mod trader_tests {
                 "same-id"
             ),
             vec![b"second".to_vec()]
+        );
+    }
+    const TABLES: &[&str] = &[
+        "general",
+        "order_position_index",
+        "order_event",
+        "position_event",
+        "order",
+        "position",
+        "account_event",
+        "trade",
+        "quote",
+        "bar",
+        "signal",
+        "custom",
+        "strategy",
+        "client",
+        "account",
+        "instrument",
+        "currency",
+        "trader",
+    ];
+    type StoredRows = AHashMap<(String, String, String), Vec<u8>>;
+    type TraderCommands = std::sync::Arc<std::sync::Mutex<Vec<(String, Option<TraderId>)>>>;
+    #[derive(Default)]
+    struct TraderConnectionDouble {
+        rows: StoredRows,
+        before: Option<StoredRows>,
+        commands: TraderCommands,
+        fail_at: Option<usize>,
+        rollback_error: bool,
+        uncertain_commit: bool,
+        pending_delete: bool,
+        count_override: Option<u64>,
+        discarded: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl Drop for TraderConnectionDouble {
+        fn drop(&mut self) {
+            self.discarded
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    impl TraderConnectionDouble {
+        fn record(&self, statement: &str, owner: Option<TraderId>) -> anyhow::Result<()> {
+            let mut commands = self.commands.lock().unwrap();
+            let index = commands.len();
+            commands.push((statement.to_string(), owner));
+            anyhow::ensure!(
+                self.fail_at != Some(index),
+                "injected failure {index}: {statement}"
+            );
+            Ok(())
+        }
+        fn populated() -> Self {
+            let mut con = Self::default();
+            for table in TABLES {
+                for owner in ["A-001", "B-001"] {
+                    let key = if *table == "trader" { owner } else { "same-id" };
+                    con.rows.insert(
+                        ((*table).to_string(), owner.to_string(), key.to_string()),
+                        b"\x00\xffmalformed".to_vec(),
+                    );
+                }
+            }
+            con.rows.insert(
+                ("chain".into(), "A-001".into(), "same-id".into()),
+                b"blockchain".to_vec(),
+            );
+            con
+        }
+    }
+    #[async_trait::async_trait]
+    impl TraderConnection for TraderConnectionDouble {
+        async fn begin(&mut self) -> anyhow::Result<()> {
+            self.record("BEGIN", None)?;
+            self.before = Some(self.rows.clone());
+            Ok(())
+        }
+        async fn delete_owned(&mut self, statement: &str, owner: &TraderId) -> anyhow::Result<u64> {
+            self.record(statement, Some(*owner))?;
+            if self.pending_delete {
+                std::future::pending::<()>().await;
+            }
+            let table = statement
+                .strip_prefix("DELETE FROM public.")
+                .unwrap()
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .trim_matches('"');
+            let before = self.rows.len();
+            self.rows.retain(|(stored_table, stored_owner, key), _| {
+                stored_table != table
+                    || if table == "trader" {
+                        key != owner.as_str()
+                    } else {
+                        stored_owner != owner.as_str()
+                    }
+            });
+            Ok(self
+                .count_override
+                .unwrap_or(u64::try_from(before - self.rows.len())?))
+        }
+        async fn commit(&mut self) -> anyhow::Result<()> {
+            if self.uncertain_commit {
+                self.before = None;
+                anyhow::bail!("commit response lost");
+            }
+            self.record("COMMIT", None)?;
+            self.before = None;
+            Ok(())
+        }
+        async fn rollback(&mut self) -> anyhow::Result<()> {
+            self.record("ROLLBACK", None)?;
+            anyhow::ensure!(!self.rollback_error, "rollback refused");
+            if let Some(before) = self.before.take() {
+                self.rows = before;
+            }
+            Ok(())
+        }
+        async fn owner_ids(&mut self, statement: &str) -> anyhow::Result<Vec<String>> {
+            self.record(statement, None)?;
+            assert_eq!(statement.matches("SELECT ").count(), 18);
+            assert_eq!(statement.matches(" UNION ALL ").count(), 17);
+            let mut result = Vec::new();
+            for table in TABLES {
+                let expected = if *table == "trader" {
+                    "SELECT id AS trader_id FROM public.trader".to_string()
+                } else {
+                    format!("SELECT trader_id FROM public.\"{table}\"")
+                };
+                assert!(statement.contains(&expected));
+                result.extend(
+                    self.rows
+                        .keys()
+                        .filter(|(stored_table, _, _)| stored_table == table)
+                        .map(|(_, owner, key)| {
+                            if *table == "trader" {
+                                key.clone()
+                            } else {
+                                owner.clone()
+                            }
+                        }),
+                );
+            }
+            Ok(result)
+        }
+    }
+    #[tokio::test]
+    async fn trader_flush_deletes_each_owned_table_in_order_and_keeps_other_bytes() {
+        let mut con = TraderConnectionDouble::populated();
+        let before = con.rows.clone();
+        let owner = TraderId::from("A-001");
+        assert_eq!(flush_trader_on(&mut con, &owner).await.unwrap(), 18);
+        let commands = con.commands.lock().unwrap().clone();
+        assert_eq!(commands.len(), 20);
+        assert_eq!(commands[0], ("BEGIN".into(), None));
+        for (table, command) in TABLES.iter().zip(&commands[1..19]) {
+            let statement = if *table == "trader" {
+                "DELETE FROM public.trader WHERE id=$1".to_string()
+            } else {
+                format!("DELETE FROM public.\"{table}\" WHERE trader_id=$1")
+            };
+            assert_eq!(*command, (statement, Some(owner)));
+        }
+        assert_eq!(commands[19], ("COMMIT".into(), None));
+        for (key, bytes) in before {
+            if key.1 == "B-001" || key.0 == "chain" {
+                assert_eq!(con.rows.get(&key), Some(&bytes));
+            }
+        }
+        assert_eq!(
+            traders_on(&mut con).await.unwrap(),
+            vec![TraderId::from("B-001")]
+        );
+        assert_eq!(flush_trader_on(&mut con, &owner).await.unwrap(), 0);
+    }
+    #[tokio::test]
+    async fn trader_listing_includes_every_sole_collection_without_decoding_values() {
+        for table in TABLES {
+            let mut con = TraderConnectionDouble::default();
+            let key = if *table == "trader" {
+                "A-001"
+            } else {
+                "same-id"
+            };
+            con.rows.insert(
+                ((*table).to_string(), "A-001".into(), key.into()),
+                b"\xffinvalid-json".to_vec(),
+            );
+            assert_eq!(
+                traders_on(&mut con).await.unwrap(),
+                vec![TraderId::from("A-001")]
+            );
+            assert_eq!(
+                flush_trader_on(&mut con, &TraderId::from("A-001"))
+                    .await
+                    .unwrap(),
+                1
+            );
+            assert!(traders_on(&mut con).await.unwrap().is_empty());
+        }
+        let mut con = TraderConnectionDouble::default();
+        con.rows.insert(
+            ("general".into(), "invalid".into(), "id".into()),
+            Vec::new(),
+        );
+        assert!(
+            traders_on(&mut con)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("invalid stored trader owner")
+        );
+        con.fail_at = Some(con.commands.lock().unwrap().len());
+        assert!(traders_on(&mut con).await.is_err());
+    }
+    #[tokio::test]
+    async fn trader_flush_rolls_back_each_statement_failure_and_preserves_the_cause() {
+        for fail_at in 0..20 {
+            let mut con = TraderConnectionDouble::populated();
+            let before = con.rows.clone();
+            con.fail_at = Some(fail_at);
+            let error = flush_trader_on(&mut con, &TraderId::from("A-001"))
+                .await
+                .unwrap_err();
+            assert!(format!("{error:#}").contains(&format!("injected failure {fail_at}")));
+            assert_eq!(con.rows, before);
+            let commands = con.commands.lock().unwrap();
+            assert_eq!(
+                commands.last().unwrap().0,
+                if fail_at == 0 { "BEGIN" } else { "ROLLBACK" }
+            );
+        }
+        let mut con = TraderConnectionDouble::populated();
+        con.fail_at = Some(2);
+        con.rollback_error = true;
+        let error = flush_trader_on(&mut con, &TraderId::from("A-001"))
+            .await
+            .unwrap_err();
+        let error = format!("{error:#}");
+        assert!(error.contains("injected failure 2"));
+        assert!(error.contains("rollback refused"));
+    }
+    #[tokio::test]
+    async fn trader_flush_reports_count_overflow_and_commit_response_uncertainty() {
+        let mut con = TraderConnectionDouble::populated();
+        let before = con.rows.clone();
+        con.count_override = Some(u64::MAX);
+        assert!(
+            flush_trader_on(&mut con, &TraderId::from("A-001"))
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("failed to flush")
+        );
+        assert_eq!(con.rows, before);
+        let mut con = TraderConnectionDouble::populated();
+        con.uncertain_commit = true;
+        assert!(
+            format!(
+                "{:#}",
+                flush_trader_on(&mut con, &TraderId::from("A-001"))
+                    .await
+                    .unwrap_err()
+            )
+            .contains("commit response lost")
+        );
+        assert!(
+            !con.rows
+                .keys()
+                .any(|(table, owner, _)| table != "chain" && owner == "A-001")
+        );
+    }
+    #[tokio::test]
+    async fn trader_flush_timeout_discards_the_owned_connection_without_committing() {
+        let mut con = TraderConnectionDouble::populated();
+        con.pending_delete = true;
+        let discarded = con.discarded.clone();
+        let commands = con.commands.clone();
+        let result = tokio::time::timeout(std::time::Duration::from_millis(1), async move {
+            flush_trader_on(&mut con, &TraderId::from("A-001")).await
+        })
+        .await;
+        assert!(result.is_err());
+        assert!(discarded.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(
+            !commands
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(statement, _)| statement == "COMMIT")
+        );
+        let mut next = TraderConnectionDouble::populated();
+        assert_eq!(
+            flush_trader_on(&mut next, &TraderId::from("A-001"))
+                .await
+                .unwrap(),
+            18
         );
     }
 }

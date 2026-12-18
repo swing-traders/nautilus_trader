@@ -44,21 +44,44 @@ class MockCacheDatabase(CacheDatabaseFacade):
         self,
         trader_id: TraderId = TraderId("TESTER-000"),
         general_by_trader: dict[TraderId, dict[str, bytes]] | None = None,
+        collections_by_trader: dict[TraderId, dict[str, dict]] | None = None,
     ) -> None:
         super().__init__(trader_id=trader_id)
         self._general_by_trader = {} if general_by_trader is None else general_by_trader
         self.general = self._general_by_trader.setdefault(trader_id, {})
-        self.currencies: dict[str, Currency] = {}
-        self.instruments: dict[InstrumentId, Instrument] = {}
-        self.synthetics: dict[InstrumentId, SyntheticInstrument] = {}
-        self.accounts: dict[AccountId, Account] = {}
-        self.orders: dict[ClientOrderId, Order] = {}
-        self.positions: dict[PositionId, Position] = {}
-        self.order_states: dict[ClientOrderId, dict[str, Any]] = {}
-        self.position_states: dict[PositionId, dict[str, Any]] = {}
-        self.last_heartbeat: int = 0
-        self._index_order_position: dict[ClientOrderId, PositionId] = {}
-        self._index_order_client: dict[ClientOrderId, ClientId] = {}
+        self._collections_by_trader = {} if collections_by_trader is None else collections_by_trader
+        owned_collections = self._collections_by_trader.setdefault(trader_id, {})
+        self.currencies: dict[str, Currency] = owned_collections.setdefault("currencies", {})
+        self.instruments: dict[InstrumentId, Instrument] = owned_collections.setdefault(
+            "instruments", {}
+        )
+        self.synthetics: dict[InstrumentId, SyntheticInstrument] = owned_collections.setdefault(
+            "synthetics", {}
+        )
+        self.accounts: dict[AccountId, Account] = owned_collections.setdefault("accounts", {})
+        self.orders: dict[ClientOrderId, Order] = owned_collections.setdefault("orders", {})
+        self.positions: dict[PositionId, Position] = owned_collections.setdefault("positions", {})
+        self.order_states: dict[ClientOrderId, dict[str, Any]] = owned_collections.setdefault(
+            "order_states", {}
+        )
+        self.position_states: dict[PositionId, dict[str, Any]] = owned_collections.setdefault(
+            "position_states", {}
+        )
+        self._health = owned_collections.setdefault("health", {})
+        self._index_order_position: dict[ClientOrderId, PositionId] = owned_collections.setdefault(
+            "_index_order_position", {}
+        )
+        self._index_order_client: dict[ClientOrderId, ClientId] = owned_collections.setdefault(
+            "_index_order_client", {}
+        )
+
+    @property
+    def last_heartbeat(self) -> int:
+        return self._health.get("heartbeat", 0)
+
+    @last_heartbeat.setter
+    def last_heartbeat(self, value: int) -> None:
+        self._health["heartbeat"] = value
 
     def keys_general_all(self, prefix: str = "") -> list[tuple[TraderId, str]]:
         if not isinstance(prefix, str):
@@ -91,6 +114,26 @@ class MockCacheDatabase(CacheDatabaseFacade):
         deleted = int(key in values)
         values.pop(key, None)
         return deleted
+
+    def flush_trader(self, trader_id: TraderId) -> int:
+        if not isinstance(trader_id, TraderId):
+            raise TypeError("trader_id must be a TraderId")
+        general = self._general_by_trader.get(trader_id, {})
+        removed = len(general)
+        general.clear()
+        for values in self._collections_by_trader.get(trader_id, {}).values():
+            removed += len(values)
+            values.clear()
+        return removed
+
+    def traders(self) -> list[TraderId]:
+        owners = {owner for owner, values in self._general_by_trader.items() if values}
+        owners.update(
+            owner
+            for owner, collections in self._collections_by_trader.items()
+            if any(collections.values())
+        )
+        return sorted(owners, key=str)
 
     def close(self) -> None:
         pass
@@ -130,7 +173,7 @@ class MockCacheDatabase(CacheDatabaseFacade):
         self.positions.clear()
         self.order_states.clear()
         self.position_states.clear()
-        self.last_heartbeat = 0
+        self._health.clear()
         self._index_order_position.clear()
         self._index_order_client.clear()
 
