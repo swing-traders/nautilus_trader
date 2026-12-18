@@ -72,6 +72,8 @@ pub enum DatabaseCommand {
     Drop(DatabaseConfig),
     /// Assigns explicit owners to legacy general documents.
     MigrateGeneral(GeneralMigrationConfig),
+    /// Assigns explicit owners to every legacy cache row.
+    MigrateCache(CacheMigrationConfig),
 }
 
 #[derive(Parser, Debug, Clone)]
@@ -92,6 +94,28 @@ pub struct GeneralMigrationConfig {
     #[arg(long)]
     pub(crate) password: Option<String>,
     /// JSON key-to-trader ownership manifest.
+    #[arg(long)]
+    pub(crate) owners: std::path::PathBuf,
+}
+
+#[derive(Parser, Debug, Clone)]
+pub struct CacheMigrationConfig {
+    /// Hostname or IP address of the database server.
+    #[arg(long)]
+    pub(crate) host: Option<String>,
+    /// Port number of the database server.
+    #[arg(long)]
+    pub(crate) port: Option<u16>,
+    /// Username for connecting to the database.
+    #[arg(long)]
+    pub(crate) username: Option<String>,
+    /// Name of the database.
+    #[arg(long)]
+    pub(crate) database: Option<String>,
+    /// Password for connecting to the database.
+    #[arg(long)]
+    pub(crate) password: Option<String>,
+    /// JSON table/key-to-traders ownership manifest.
     #[arg(long)]
     pub(crate) owners: std::path::PathBuf,
 }

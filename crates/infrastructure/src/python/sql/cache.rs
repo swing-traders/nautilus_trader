@@ -120,8 +120,9 @@ impl PostgresCacheDatabase {
 
     #[pyo3(name = "load_currency")]
     fn py_load_currency(&self, code: &str) -> PyResult<Option<Currency>> {
-        let result = get_runtime()
-            .block_on(async { DatabaseQueries::load_currency(&self.pool, code).await });
+        let result = get_runtime().block_on(async {
+            DatabaseQueries::load_currency(&self.pool, &self.trader_id, code).await
+        });
         result.map_err(to_pyruntime_err)
     }
 
@@ -144,8 +145,9 @@ impl PostgresCacheDatabase {
 
     #[pyo3(name = "load_currencies")]
     fn py_load_currencies(&self) -> PyResult<Vec<Currency>> {
-        let result =
-            get_runtime().block_on(async { DatabaseQueries::load_currencies(&self.pool).await });
+        let result = get_runtime().block_on(async {
+            DatabaseQueries::load_currencies(&self.pool, &self.trader_id).await
+        });
         result.map_err(to_pyruntime_err)
     }
 
@@ -156,9 +158,10 @@ impl PostgresCacheDatabase {
         instrument_id: InstrumentId,
     ) -> PyResult<Option<Py<PyAny>>> {
         get_runtime().block_on(async {
-            let result = DatabaseQueries::load_instrument(&self.pool, &instrument_id)
-                .await
-                .map_err(to_pyruntime_err)?;
+            let result =
+                DatabaseQueries::load_instrument(&self.pool, &self.trader_id, &instrument_id)
+                    .await
+                    .map_err(to_pyruntime_err)?;
 
             match result {
                 Some(instrument) => {
@@ -173,7 +176,7 @@ impl PostgresCacheDatabase {
     #[pyo3(name = "load_instruments")]
     fn py_load_instruments(&self, py: Python) -> PyResult<Vec<Py<PyAny>>> {
         get_runtime().block_on(async {
-            let result = DatabaseQueries::load_instruments(&self.pool)
+            let result = DatabaseQueries::load_instruments(&self.pool, &self.trader_id)
                 .await
                 .map_err(to_pyruntime_err)?;
             let mut instruments = Vec::new();
@@ -193,7 +196,7 @@ impl PostgresCacheDatabase {
         client_order_id: ClientOrderId,
     ) -> PyResult<Option<Py<PyAny>>> {
         get_runtime().block_on(async {
-            let result = DatabaseQueries::load_order(&self.pool, &client_order_id)
+            let result = DatabaseQueries::load_order(&self.pool, &self.trader_id, &client_order_id)
                 .await
                 .map_err(to_pyruntime_err)?;
 
@@ -210,7 +213,7 @@ impl PostgresCacheDatabase {
     #[pyo3(name = "load_account")]
     fn py_load_account(&self, py: Python, account_id: AccountId) -> PyResult<Option<Py<PyAny>>> {
         get_runtime().block_on(async {
-            let result = DatabaseQueries::load_account(&self.pool, &account_id)
+            let result = DatabaseQueries::load_account(&self.pool, &self.trader_id, &account_id)
                 .await
                 .map_err(to_pyruntime_err)?;
 
@@ -227,7 +230,7 @@ impl PostgresCacheDatabase {
     #[pyo3(name = "load_quotes")]
     fn py_load_quotes(&self, py: Python, instrument_id: InstrumentId) -> PyResult<Vec<Py<PyAny>>> {
         get_runtime().block_on(async {
-            let result = DatabaseQueries::load_quotes(&self.pool, &instrument_id)
+            let result = DatabaseQueries::load_quotes(&self.pool, &self.trader_id, &instrument_id)
                 .await
                 .map_err(to_pyruntime_err)?;
             let mut quotes = Vec::new();
@@ -243,7 +246,7 @@ impl PostgresCacheDatabase {
     #[pyo3(name = "load_trades")]
     fn py_load_trades(&self, py: Python, instrument_id: InstrumentId) -> PyResult<Vec<Py<PyAny>>> {
         get_runtime().block_on(async {
-            let result = DatabaseQueries::load_trades(&self.pool, &instrument_id)
+            let result = DatabaseQueries::load_trades(&self.pool, &self.trader_id, &instrument_id)
                 .await
                 .map_err(to_pyruntime_err)?;
             let mut trades = Vec::new();
@@ -259,7 +262,7 @@ impl PostgresCacheDatabase {
     #[pyo3(name = "load_bars")]
     fn py_load_bars(&self, py: Python, instrument_id: InstrumentId) -> PyResult<Vec<Py<PyAny>>> {
         get_runtime().block_on(async {
-            let result = DatabaseQueries::load_bars(&self.pool, &instrument_id)
+            let result = DatabaseQueries::load_bars(&self.pool, &self.trader_id, &instrument_id)
                 .await
                 .map_err(to_pyruntime_err)?;
             let mut bars = Vec::new();
@@ -275,7 +278,7 @@ impl PostgresCacheDatabase {
     #[pyo3(name = "load_signals")]
     fn py_load_signals(&self, name: &str) -> PyResult<Vec<Signal>> {
         get_runtime().block_on(async {
-            DatabaseQueries::load_signals(&self.pool, name)
+            DatabaseQueries::load_signals(&self.pool, &self.trader_id, name)
                 .await
                 .map_err(to_pyruntime_err)
         })
@@ -285,7 +288,9 @@ impl PostgresCacheDatabase {
     #[expect(clippy::needless_pass_by_value)]
     fn py_load_custom_data(&self, data_type: DataType) -> PyResult<Vec<CustomData>> {
         get_runtime()
-            .block_on(async { DatabaseQueries::load_custom_data(&self.pool, &data_type).await })
+            .block_on(async {
+                DatabaseQueries::load_custom_data(&self.pool, &self.trader_id, &data_type).await
+            })
             .map_err(to_pyruntime_err)
     }
 
@@ -295,7 +300,7 @@ impl PostgresCacheDatabase {
         client_order_id: ClientOrderId,
     ) -> PyResult<Option<OrderSnapshot>> {
         get_runtime().block_on(async {
-            DatabaseQueries::load_order_snapshot(&self.pool, &client_order_id)
+            DatabaseQueries::load_order_snapshot(&self.pool, &self.trader_id, &client_order_id)
                 .await
                 .map_err(to_pyruntime_err)
         })
@@ -307,7 +312,7 @@ impl PostgresCacheDatabase {
         position_id: PositionId,
     ) -> PyResult<Option<PositionSnapshot>> {
         get_runtime().block_on(async {
-            DatabaseQueries::load_position_snapshot(&self.pool, &position_id)
+            DatabaseQueries::load_position_snapshot(&self.pool, &self.trader_id, &position_id)
                 .await
                 .map_err(to_pyruntime_err)
         })

@@ -440,13 +440,15 @@ mod serial_tests {
             .maybe_account_id(account_id)
             .build();
 
+        let trader_id = event.trader_id;
+
         // Insert into database
-        DatabaseQueries::add_order_event(pool, Box::new(event), None)
+        DatabaseQueries::add_order_event(pool, &trader_id, Box::new(event), None)
             .await
             .unwrap();
 
         // Load back events
-        let events = DatabaseQueries::load_order_events(pool, &client_order_id)
+        let events = DatabaseQueries::load_order_events(pool, &trader_id, &client_order_id)
             .await
             .unwrap();
 
@@ -499,11 +501,11 @@ mod serial_tests {
             .maybe_account_id(account_id)
             .build();
 
-        DatabaseQueries::add_order_event(pool, Box::new(event), None)
+        DatabaseQueries::add_order_event(pool, &trader_id, Box::new(event), None)
             .await
             .unwrap();
 
-        let events = DatabaseQueries::load_order_events(pool, &client_order_id)
+        let events = DatabaseQueries::load_order_events(pool, &trader_id, &client_order_id)
             .await
             .unwrap();
 

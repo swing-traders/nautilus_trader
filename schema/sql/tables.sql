@@ -11,38 +11,47 @@ CREATE TABLE IF NOT EXISTS "trader" (
 );
 
 CREATE TABLE IF NOT EXISTS "account" (
-  id TEXT PRIMARY KEY NOT NULL
+    trader_id TEXT NOT NULL REFERENCES trader(id) ON DELETE CASCADE,
+  id TEXT NOT NULL,
+    PRIMARY KEY (trader_id, id)
 );
 
 CREATE TABLE IF NOT EXISTS "client" (
-    id TEXT PRIMARY KEY NOT NULL
+    trader_id TEXT NOT NULL REFERENCES trader(id) ON DELETE CASCADE,
+    id TEXT NOT NULL,
+    PRIMARY KEY (trader_id, id)
 );
 
 CREATE TABLE IF NOT EXISTS "strategy" (
-  id TEXT PRIMARY KEY NOT NULL,
+    trader_id TEXT NOT NULL REFERENCES trader(id) ON DELETE CASCADE,
+  id TEXT NOT NULL,
   order_id_tag TEXT,
   oms_type TEXT,
   manage_contingent_orders BOOLEAN,
-  manage_gtd_expiry BOOLEAN
+  manage_gtd_expiry BOOLEAN,
+    PRIMARY KEY (trader_id, id)
 );
 
 CREATE TABLE IF NOT EXISTS "currency" (
-    id TEXT PRIMARY KEY NOT NULL,
+    trader_id TEXT NOT NULL REFERENCES trader(id) ON DELETE CASCADE,
+    id TEXT NOT NULL,
     precision INTEGER,
     iso4217 INTEGER,
     name TEXT,
-    currency_type CURRENCY_TYPE
+    currency_type CURRENCY_TYPE,
+    PRIMARY KEY (trader_id, id)
 );
 
 CREATE TABLE IF NOT EXISTS "instrument" (
-    id TEXT PRIMARY KEY NOT NULL,
+    trader_id TEXT NOT NULL REFERENCES trader(id) ON DELETE CASCADE,
+    id TEXT NOT NULL,
     kind TEXT,
     raw_symbol TEXT NOT NULL,
     asset_class ASSET_CLASS,
     underlying TEXT,
-    base_currency TEXT REFERENCES currency(id),
-    quote_currency TEXT REFERENCES currency(id),
-    settlement_currency TEXT REFERENCES currency(id),
+    base_currency TEXT,
+    quote_currency TEXT,
+    settlement_currency TEXT,
     isin TEXT,
     exchange TEXT,
     strategy_type TEXT,
@@ -70,14 +79,18 @@ CREATE TABLE IF NOT EXISTS "instrument" (
     ts_event TEXT NOT NULL,
     ts_init TEXT NOT NULL,
     created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+    updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (trader_id, id),
+    FOREIGN KEY (trader_id, base_currency) REFERENCES currency(trader_id, id),
+    FOREIGN KEY (trader_id, quote_currency) REFERENCES currency(trader_id, id),
+    FOREIGN KEY (trader_id, settlement_currency) REFERENCES currency(trader_id, id)
 );
 
 CREATE TABLE IF NOT EXISTS "order" (
-    id TEXT PRIMARY KEY NOT NULL,
-    trader_id TEXT REFERENCES trader(id) ON DELETE CASCADE,
+    id TEXT NOT NULL,
+    trader_id TEXT NOT NULL REFERENCES trader(id) ON DELETE CASCADE,
     strategy_id TEXT NOT NULL,
-    instrument_id TEXT REFERENCES instrument(id) ON DELETE CASCADE,
+    instrument_id TEXT,
     client_order_id TEXT NOT NULL,
     venue_order_id TEXT,
     position_id TEXT,
@@ -119,7 +132,9 @@ CREATE TABLE IF NOT EXISTS "order" (
     ts_init TEXT NOT NULL,
     ts_last TEXT NOT NULL,
     created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+    updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (trader_id, id),
+    FOREIGN KEY (trader_id, instrument_id) REFERENCES instrument(trader_id, id) ON DELETE CASCADE
 );
 -- Bring databases created before trailing-stop activation-price persistence forward
 ALTER TABLE "order" ADD COLUMN IF NOT EXISTS activation_price TEXT;
@@ -151,16 +166,16 @@ BEGIN
 END $$;
 
 CREATE TABLE IF NOT EXISTS "order_event" (
-    id TEXT PRIMARY KEY NOT NULL,
+    id TEXT NOT NULL,
     kind TEXT NOT NULL,
-    trader_id TEXT REFERENCES trader(id) ON DELETE CASCADE,
+    trader_id TEXT NOT NULL REFERENCES trader(id) ON DELETE CASCADE,
     strategy_id TEXT NOT NULL,
-    instrument_id TEXT REFERENCES instrument(id) ON DELETE CASCADE,
+    instrument_id TEXT,
     client_order_id TEXT NOT NULL,
-    client_id TEXT REFERENCES client(id) ON DELETE CASCADE,
+    client_id TEXT,
     reason TEXT,
     trade_id TEXT,
-    currency TEXT REFERENCES currency(id),
+    currency TEXT,
     order_type TEXT,
     order_side TEXT,
     quantity TEXT,
@@ -198,30 +213,36 @@ CREATE TABLE IF NOT EXISTS "order_event" (
     ts_event TEXT NOT NULL,
     ts_init TEXT NOT NULL,
     created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+    updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (trader_id, id),
+    FOREIGN KEY (trader_id, instrument_id) REFERENCES instrument(trader_id, id) ON DELETE CASCADE,
+    FOREIGN KEY (trader_id, client_id) REFERENCES client(trader_id, id) ON DELETE CASCADE,
+    FOREIGN KEY (trader_id, currency) REFERENCES currency(trader_id, id)
 );
 -- Bring databases created before trailing-stop activation-price persistence forward
 ALTER TABLE "order_event" ADD COLUMN IF NOT EXISTS activation_price TEXT;
 
 CREATE TABLE IF NOT EXISTS "order_position_index" (
-    client_order_id TEXT PRIMARY KEY NOT NULL,
+    trader_id TEXT NOT NULL REFERENCES trader(id) ON DELETE CASCADE,
+    client_order_id TEXT NOT NULL,
     position_id TEXT NOT NULL,
     created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+    updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (trader_id, client_order_id)
 );
 
 CREATE TABLE IF NOT EXISTS "position_event" (
-    event_sequence BIGSERIAL PRIMARY KEY NOT NULL,
+    event_sequence BIGSERIAL NOT NULL,
     id TEXT NOT NULL,
     kind TEXT NOT NULL,
-    trader_id TEXT REFERENCES trader(id) ON DELETE CASCADE,
+    trader_id TEXT NOT NULL REFERENCES trader(id) ON DELETE CASCADE,
     strategy_id TEXT NOT NULL,
-    instrument_id TEXT REFERENCES instrument(id) ON DELETE CASCADE,
+    instrument_id TEXT,
     client_order_id TEXT NOT NULL,
     venue_order_id TEXT NOT NULL,
     account_id TEXT NOT NULL,
     trade_id TEXT NOT NULL,
-    currency TEXT REFERENCES currency(id),
+    currency TEXT,
     order_type TEXT NOT NULL,
     order_side TEXT NOT NULL,
     last_px TEXT NOT NULL,
@@ -232,17 +253,20 @@ CREATE TABLE IF NOT EXISTS "position_event" (
     ts_event TEXT NOT NULL,
     ts_init TEXT NOT NULL,
     created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+    updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (trader_id, event_sequence),
+    FOREIGN KEY (trader_id, instrument_id) REFERENCES instrument(trader_id, id) ON DELETE CASCADE,
+    FOREIGN KEY (trader_id, currency) REFERENCES currency(trader_id, id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_position_event_position_id
-    ON position_event(position_id, event_sequence);
+    ON position_event(trader_id, position_id, event_sequence);
 
 CREATE TABLE IF NOT EXISTS "position"(
-    id TEXT PRIMARY KEY NOT NULL,
-    trader_id TEXT REFERENCES trader(id) ON DELETE CASCADE,
+    id TEXT NOT NULL,
+    trader_id TEXT NOT NULL REFERENCES trader(id) ON DELETE CASCADE,
     strategy_id TEXT NOT NULL,
-    instrument_id TEXT REFERENCES instrument(id) ON DELETE CASCADE,
+    instrument_id TEXT,
     account_id TEXT NOT NULL,
     opening_order_id TEXT NOT NULL,
     closing_order_id TEXT,  -- REFERENCES TBD
@@ -267,27 +291,34 @@ CREATE TABLE IF NOT EXISTS "position"(
     ts_last TEXT NOT NULL,
     replay_state JSONB,
     created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+    updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (trader_id, id),
+    FOREIGN KEY (trader_id, instrument_id) REFERENCES instrument(trader_id, id) ON DELETE CASCADE
 );
 ALTER TABLE "position" ADD COLUMN IF NOT EXISTS replay_state JSONB;
 
 CREATE TABLE IF NOT EXISTS "account_event"(
-    id TEXT PRIMARY KEY NOT NULL,
+    trader_id TEXT NOT NULL REFERENCES trader(id) ON DELETE CASCADE,
+    id TEXT NOT NULL,
     kind TEXT NOT NULL,
-    account_id TEXT REFERENCES account(id) ON DELETE CASCADE,
-    base_currency TEXT REFERENCES currency(id),
+    account_id TEXT,
+    base_currency TEXT,
     balances JSONB,
     margins JSONB,
     is_reported BOOLEAN DEFAULT FALSE,
     ts_event TEXT NOT NULL,
     ts_init TEXT NOT NULL,
     created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+    updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (trader_id, id),
+    FOREIGN KEY (trader_id, account_id) REFERENCES account(trader_id, id) ON DELETE CASCADE,
+    FOREIGN KEY (trader_id, base_currency) REFERENCES currency(trader_id, id)
 );
 
 CREATE TABLE IF NOT EXISTS "trade" (
-    id BIGSERIAL PRIMARY KEY NOT NULL,
-    instrument_id TEXT REFERENCES instrument(id) ON DELETE CASCADE,
+    trader_id TEXT NOT NULL REFERENCES trader(id) ON DELETE CASCADE,
+    id BIGSERIAL NOT NULL,
+    instrument_id TEXT,
     price TEXT NOT NULL,
     quantity TEXT NOT NULL,
     aggressor_side AGGRESSOR_SIDE,
@@ -295,12 +326,15 @@ CREATE TABLE IF NOT EXISTS "trade" (
     ts_event TEXT NOT NULL,
     ts_init TEXT NOT NULL,
     created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+    updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (trader_id, id),
+    FOREIGN KEY (trader_id, instrument_id) REFERENCES instrument(trader_id, id) ON DELETE CASCADE
 );
 
 CREATE TABLE IF NOT EXISTS "quote" (
-    id BIGSERIAL PRIMARY KEY NOT NULL,
-    instrument_id TEXT REFERENCES instrument(id) ON DELETE CASCADE,
+    trader_id TEXT NOT NULL REFERENCES trader(id) ON DELETE CASCADE,
+    id BIGSERIAL NOT NULL,
+    instrument_id TEXT,
     bid_price TEXT NOT NULL,
     ask_price TEXT NOT NULL,
     bid_size TEXT NOT NULL,
@@ -308,12 +342,15 @@ CREATE TABLE IF NOT EXISTS "quote" (
     ts_event TEXT NOT NULL,
     ts_init TEXT NOT NULL,
     created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+    updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (trader_id, id),
+    FOREIGN KEY (trader_id, instrument_id) REFERENCES instrument(trader_id, id) ON DELETE CASCADE
 );
 
 CREATE TABLE IF NOT EXISTS "bar" (
-    id BIGSERIAL PRIMARY KEY NOT NULL,
-    instrument_id TEXT REFERENCES instrument(id) ON DELETE CASCADE,
+    trader_id TEXT NOT NULL REFERENCES trader(id) ON DELETE CASCADE,
+    id BIGSERIAL NOT NULL,
+    instrument_id TEXT,
     step INTEGER NOT NULL,
     bar_aggregation BAR_AGGREGATION NOT NULL,
     price_type PRICE_TYPE NOT NULL,
@@ -326,21 +363,26 @@ CREATE TABLE IF NOT EXISTS "bar" (
     ts_event TEXT NOT NULL,
     ts_init TEXT NOT NULL,
     created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+    updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (trader_id, id),
+    FOREIGN KEY (trader_id, instrument_id) REFERENCES instrument(trader_id, id) ON DELETE CASCADE
 );
 
 CREATE TABLE IF NOT EXISTS "signal" (
-    id BIGSERIAL PRIMARY KEY NOT NULL,
+    trader_id TEXT NOT NULL REFERENCES trader(id) ON DELETE CASCADE,
+    id BIGSERIAL NOT NULL,
     name TEXT NOT NULL,
     value TEXT NOT NULL,
     ts_event TEXT NOT NULL,
     ts_init TEXT NOT NULL,
     created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+    updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (trader_id, id)
 );
 
 CREATE TABLE IF NOT EXISTS "custom" (
-    id BIGSERIAL PRIMARY KEY NOT NULL,
+    trader_id TEXT NOT NULL REFERENCES trader(id) ON DELETE CASCADE,
+    id BIGSERIAL NOT NULL,
     data_type TEXT NOT NULL,
     metadata JSONB NOT NULL,
     identifier TEXT NOT NULL,
@@ -348,7 +390,8 @@ CREATE TABLE IF NOT EXISTS "custom" (
     ts_event TEXT NOT NULL,
     ts_init TEXT NOT NULL,
     created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+    updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (trader_id, id)
 );
 
 ------------------- BLOCKCHAIN -------------------

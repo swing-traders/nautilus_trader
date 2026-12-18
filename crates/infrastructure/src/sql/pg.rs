@@ -13,6 +13,8 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use derive_builder::Builder;
 use nautilus_model::identifiers::TraderId;
 use regex::Regex;
@@ -713,6 +715,715 @@ async fn migrate_general_owners_on(
     Ok(())
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CacheOwnerAssignment {
+    pub table: String,
+    pub key: String,
+    pub traders: Vec<String>,
+}
+
+type CacheTableShape = (String, Option<String>, String, Vec<String>, String);
+type ExpectedCacheTable = (
+    &'static str,
+    Option<&'static str>,
+    &'static str,
+    &'static [&'static str],
+);
+
+const LEGACY_CACHE_TABLES: &[ExpectedCacheTable] = &[
+    ("general", Some("text:NO"), "trader_id,id", &[]),
+    ("trader", None, "id", &[]),
+    ("account", None, "id", &[]),
+    ("client", None, "id", &[]),
+    ("strategy", None, "id", &[]),
+    ("currency", None, "id", &[]),
+    (
+        "instrument",
+        None,
+        "id",
+        &[
+            "base_currency->currency(id):a",
+            "quote_currency->currency(id):a",
+            "settlement_currency->currency(id):a",
+        ],
+    ),
+    (
+        "order",
+        Some("text:YES"),
+        "id",
+        &["instrument_id->instrument(id):c", "trader_id->trader(id):c"],
+    ),
+    (
+        "order_event",
+        Some("text:YES"),
+        "id",
+        &[
+            "client_id->client(id):c",
+            "currency->currency(id):a",
+            "instrument_id->instrument(id):c",
+            "trader_id->trader(id):c",
+        ],
+    ),
+    ("order_position_index", None, "client_order_id", &[]),
+    (
+        "position_event",
+        Some("text:YES"),
+        "event_sequence",
+        &[
+            "currency->currency(id):a",
+            "instrument_id->instrument(id):c",
+            "trader_id->trader(id):c",
+        ],
+    ),
+    (
+        "position",
+        Some("text:YES"),
+        "id",
+        &["instrument_id->instrument(id):c", "trader_id->trader(id):c"],
+    ),
+    (
+        "account_event",
+        None,
+        "id",
+        &["account_id->account(id):c", "base_currency->currency(id):a"],
+    ),
+    ("trade", None, "id", &["instrument_id->instrument(id):c"]),
+    ("quote", None, "id", &["instrument_id->instrument(id):c"]),
+    ("bar", None, "id", &["instrument_id->instrument(id):c"]),
+    ("signal", None, "id", &[]),
+    ("custom", None, "id", &[]),
+];
+const OWNED_CACHE_TABLES: &[ExpectedCacheTable] = &[
+    ("general", Some("text:NO"), "trader_id,id", &[]),
+    ("trader", None, "id", &[]),
+    (
+        "account",
+        Some("text:NO"),
+        "trader_id,id",
+        &["trader_id->trader(id):c"],
+    ),
+    (
+        "client",
+        Some("text:NO"),
+        "trader_id,id",
+        &["trader_id->trader(id):c"],
+    ),
+    (
+        "strategy",
+        Some("text:NO"),
+        "trader_id,id",
+        &["trader_id->trader(id):c"],
+    ),
+    (
+        "currency",
+        Some("text:NO"),
+        "trader_id,id",
+        &["trader_id->trader(id):c"],
+    ),
+    (
+        "instrument",
+        Some("text:NO"),
+        "trader_id,id",
+        &[
+            "trader_id,base_currency->currency(trader_id,id):a",
+            "trader_id,quote_currency->currency(trader_id,id):a",
+            "trader_id,settlement_currency->currency(trader_id,id):a",
+            "trader_id->trader(id):c",
+        ],
+    ),
+    (
+        "order",
+        Some("text:NO"),
+        "trader_id,id",
+        &[
+            "trader_id,instrument_id->instrument(trader_id,id):c",
+            "trader_id->trader(id):c",
+        ],
+    ),
+    (
+        "order_event",
+        Some("text:NO"),
+        "trader_id,id",
+        &[
+            "trader_id,client_id->client(trader_id,id):c",
+            "trader_id,currency->currency(trader_id,id):a",
+            "trader_id,instrument_id->instrument(trader_id,id):c",
+            "trader_id->trader(id):c",
+        ],
+    ),
+    (
+        "order_position_index",
+        Some("text:NO"),
+        "trader_id,client_order_id",
+        &["trader_id->trader(id):c"],
+    ),
+    (
+        "position_event",
+        Some("text:NO"),
+        "trader_id,event_sequence",
+        &[
+            "trader_id,currency->currency(trader_id,id):a",
+            "trader_id,instrument_id->instrument(trader_id,id):c",
+            "trader_id->trader(id):c",
+        ],
+    ),
+    (
+        "position",
+        Some("text:NO"),
+        "trader_id,id",
+        &[
+            "trader_id,instrument_id->instrument(trader_id,id):c",
+            "trader_id->trader(id):c",
+        ],
+    ),
+    (
+        "account_event",
+        Some("text:NO"),
+        "trader_id,id",
+        &[
+            "trader_id,account_id->account(trader_id,id):c",
+            "trader_id,base_currency->currency(trader_id,id):a",
+            "trader_id->trader(id):c",
+        ],
+    ),
+    (
+        "trade",
+        Some("text:NO"),
+        "trader_id,id",
+        &[
+            "trader_id,instrument_id->instrument(trader_id,id):c",
+            "trader_id->trader(id):c",
+        ],
+    ),
+    (
+        "quote",
+        Some("text:NO"),
+        "trader_id,id",
+        &[
+            "trader_id,instrument_id->instrument(trader_id,id):c",
+            "trader_id->trader(id):c",
+        ],
+    ),
+    (
+        "bar",
+        Some("text:NO"),
+        "trader_id,id",
+        &[
+            "trader_id,instrument_id->instrument(trader_id,id):c",
+            "trader_id->trader(id):c",
+        ],
+    ),
+    (
+        "signal",
+        Some("text:NO"),
+        "trader_id,id",
+        &["trader_id->trader(id):c"],
+    ),
+    (
+        "custom",
+        Some("text:NO"),
+        "trader_id,id",
+        &["trader_id->trader(id):c"],
+    ),
+];
+
+const LEGACY_CACHE_COLUMNS: &[(&str, &str)] = &[
+    ("general", "id:text:NO,trader_id:text:NO,value:bytea:NO"),
+    ("trader", "id:text:NO,instance_id:uuid:YES"),
+    ("account", "id:text:NO"),
+    ("client", "id:text:NO"),
+    (
+        "strategy",
+        "id:text:NO,manage_contingent_orders:bool:YES,manage_gtd_expiry:bool:YES,oms_type:text:YES,order_id_tag:text:YES",
+    ),
+    (
+        "currency",
+        "currency_type:currency_type:YES,id:text:NO,iso4217:int4:YES,name:text:YES,precision:int4:YES",
+    ),
+    (
+        "instrument",
+        "activation_ns:text:YES,asset_class:asset_class:YES,base_currency:text:YES,created_at:timestamptz:YES,exchange:text:YES,expiration_ns:text:YES,id:text:NO,is_inverse:bool:YES,isin:text:YES,kind:text:YES,lot_size:text:YES,maker_fee:text:YES,margin_init:text:NO,margin_maint:text:NO,max_notional:text:YES,max_price:text:YES,max_quantity:text:YES,min_notional:text:YES,min_price:text:YES,min_quantity:text:YES,multiplier:text:YES,option_kind:text:YES,price_increment:text:NO,price_precision:int4:NO,quote_currency:text:YES,raw_symbol:text:NO,settlement_currency:text:YES,size_increment:text:YES,size_precision:int4:YES,strategy_type:text:YES,strike_price:text:YES,taker_fee:text:YES,ts_event:text:NO,ts_init:text:NO,underlying:text:YES,updated_at:timestamptz:YES",
+    ),
+    (
+        "order",
+        "account_id:text:YES,activation_price:text:YES,avg_px:numeric:YES,client_order_id:text:NO,commissions:_text:YES,contingency_type:text:YES,created_at:timestamptz:YES,display_qty:text:YES,emulation_trigger:text:YES,exec_algorithm_id:text:YES,exec_algorithm_params:jsonb:YES,exec_spawn_id:text:YES,expire_time:text:YES,filled_qty:text:YES,id:text:NO,init_id:text:NO,instrument_id:text:YES,is_post_only:bool:YES,is_quote_quantity:bool:YES,is_reduce_only:bool:YES,last_trade_id:text:YES,limit_offset:text:YES,linked_order_ids:_text:YES,liquidity_side:text:YES,order_list_id:text:YES,order_side:text:NO,order_type:text:NO,parent_order_id:text:YES,position_id:text:YES,price:text:YES,quantity:text:NO,slippage:numeric:YES,status:text:NO,strategy_id:text:NO,tags:_text:YES,time_in_force:text:NO,trader_id:text:YES,trailing_offset:text:YES,trailing_offset_type:text:YES,trigger_instrument_id:text:YES,trigger_price:text:YES,trigger_type:text:YES,ts_init:text:NO,ts_last:text:NO,updated_at:timestamptz:YES,venue_order_id:text:YES",
+    ),
+    (
+        "order_event",
+        "account_id:text:YES,activation_price:text:YES,client_id:text:YES,client_order_id:text:NO,commission:text:YES,contingency_type:text:YES,created_at:timestamptz:YES,currency:text:YES,display_qty:text:YES,emulation_trigger:text:YES,exec_algorithm_id:text:YES,exec_algorithm_params:jsonb:YES,exec_spawn_id:text:YES,expire_time:text:YES,id:text:NO,instrument_id:text:YES,kind:text:NO,last_px:text:YES,last_qty:text:YES,limit_offset:text:YES,linked_order_ids:_text:YES,liquidity_side:text:YES,order_list_id:text:YES,order_side:text:YES,order_type:text:YES,parent_order_id:text:YES,position_id:text:YES,post_only:bool:YES,price:text:YES,quantity:text:YES,quote_quantity:bool:YES,reason:text:YES,reconciliation:bool:YES,reduce_only:bool:YES,strategy_id:text:NO,tags:_text:YES,time_in_force:text:YES,trade_id:text:YES,trader_id:text:YES,trailing_offset:text:YES,trailing_offset_type:trailing_offset_type:YES,trigger_instrument_id:text:YES,trigger_price:text:YES,trigger_type:text:YES,ts_event:text:NO,ts_init:text:NO,updated_at:timestamptz:YES,venue_order_id:text:YES",
+    ),
+    (
+        "order_position_index",
+        "client_order_id:text:NO,created_at:timestamptz:YES,position_id:text:NO,updated_at:timestamptz:YES",
+    ),
+    (
+        "position_event",
+        "account_id:text:NO,client_order_id:text:NO,commission:text:YES,created_at:timestamptz:YES,currency:text:YES,event_sequence:int8:NO,id:text:NO,instrument_id:text:YES,kind:text:NO,last_px:text:NO,last_qty:text:NO,liquidity_side:text:NO,order_side:text:NO,order_type:text:NO,position_id:text:NO,strategy_id:text:NO,trade_id:text:NO,trader_id:text:YES,ts_event:text:NO,ts_init:text:NO,updated_at:timestamptz:YES,venue_order_id:text:NO",
+    ),
+    (
+        "position",
+        "account_id:text:NO,avg_px_close:float8:YES,avg_px_open:float8:NO,base_currency:text:YES,closing_order_id:text:YES,commissions:_text:YES,created_at:timestamptz:YES,duration_ns:text:YES,entry:text:NO,id:text:NO,instrument_id:text:YES,opening_order_id:text:NO,peak_qty:text:NO,quantity:text:NO,quote_currency:text:NO,realized_pnl:text:YES,realized_return:float8:YES,replay_state:jsonb:YES,settlement_currency:text:NO,side:text:NO,signed_qty:float8:NO,strategy_id:text:NO,trader_id:text:YES,ts_closed:text:YES,ts_init:text:NO,ts_last:text:NO,ts_opened:text:NO,unrealized_pnl:text:YES,updated_at:timestamptz:YES",
+    ),
+    (
+        "account_event",
+        "account_id:text:YES,balances:jsonb:YES,base_currency:text:YES,created_at:timestamptz:YES,id:text:NO,is_reported:bool:YES,kind:text:NO,margins:jsonb:YES,ts_event:text:NO,ts_init:text:NO,updated_at:timestamptz:YES",
+    ),
+    (
+        "trade",
+        "aggressor_side:aggressor_side:YES,created_at:timestamptz:YES,id:int8:NO,instrument_id:text:YES,price:text:NO,quantity:text:NO,ts_event:text:NO,ts_init:text:NO,updated_at:timestamptz:YES,venue_trade_id:text:YES",
+    ),
+    (
+        "quote",
+        "ask_price:text:NO,ask_size:text:NO,bid_price:text:NO,bid_size:text:NO,created_at:timestamptz:YES,id:int8:NO,instrument_id:text:YES,ts_event:text:NO,ts_init:text:NO,updated_at:timestamptz:YES",
+    ),
+    (
+        "bar",
+        "aggregation_source:aggregation_source:NO,bar_aggregation:bar_aggregation:NO,close:text:NO,created_at:timestamptz:YES,high:text:NO,id:int8:NO,instrument_id:text:YES,low:text:NO,open:text:NO,price_type:price_type:NO,step:int4:NO,ts_event:text:NO,ts_init:text:NO,updated_at:timestamptz:YES,volume:text:NO",
+    ),
+    (
+        "signal",
+        "created_at:timestamptz:YES,id:int8:NO,name:text:NO,ts_event:text:NO,ts_init:text:NO,updated_at:timestamptz:YES,value:text:NO",
+    ),
+    (
+        "custom",
+        "created_at:timestamptz:YES,data_type:text:NO,id:int8:NO,identifier:text:NO,metadata:jsonb:NO,ts_event:text:NO,ts_init:text:NO,updated_at:timestamptz:YES,value:jsonb:NO",
+    ),
+];
+const OWNED_CACHE_COLUMNS: &[(&str, &str)] = &[
+    ("general", "id:text:NO,trader_id:text:NO,value:bytea:NO"),
+    ("trader", "id:text:NO,instance_id:uuid:YES"),
+    ("account", "id:text:NO,trader_id:text:NO"),
+    ("client", "id:text:NO,trader_id:text:NO"),
+    (
+        "strategy",
+        "id:text:NO,manage_contingent_orders:bool:YES,manage_gtd_expiry:bool:YES,oms_type:text:YES,order_id_tag:text:YES,trader_id:text:NO",
+    ),
+    (
+        "currency",
+        "currency_type:currency_type:YES,id:text:NO,iso4217:int4:YES,name:text:YES,precision:int4:YES,trader_id:text:NO",
+    ),
+    (
+        "instrument",
+        "activation_ns:text:YES,asset_class:asset_class:YES,base_currency:text:YES,created_at:timestamptz:YES,exchange:text:YES,expiration_ns:text:YES,id:text:NO,is_inverse:bool:YES,isin:text:YES,kind:text:YES,lot_size:text:YES,maker_fee:text:YES,margin_init:text:NO,margin_maint:text:NO,max_notional:text:YES,max_price:text:YES,max_quantity:text:YES,min_notional:text:YES,min_price:text:YES,min_quantity:text:YES,multiplier:text:YES,option_kind:text:YES,price_increment:text:NO,price_precision:int4:NO,quote_currency:text:YES,raw_symbol:text:NO,settlement_currency:text:YES,size_increment:text:YES,size_precision:int4:YES,strategy_type:text:YES,strike_price:text:YES,taker_fee:text:YES,trader_id:text:NO,ts_event:text:NO,ts_init:text:NO,underlying:text:YES,updated_at:timestamptz:YES",
+    ),
+    (
+        "order",
+        "account_id:text:YES,activation_price:text:YES,avg_px:numeric:YES,client_order_id:text:NO,commissions:_text:YES,contingency_type:text:YES,created_at:timestamptz:YES,display_qty:text:YES,emulation_trigger:text:YES,exec_algorithm_id:text:YES,exec_algorithm_params:jsonb:YES,exec_spawn_id:text:YES,expire_time:text:YES,filled_qty:text:YES,id:text:NO,init_id:text:NO,instrument_id:text:YES,is_post_only:bool:YES,is_quote_quantity:bool:YES,is_reduce_only:bool:YES,last_trade_id:text:YES,limit_offset:text:YES,linked_order_ids:_text:YES,liquidity_side:text:YES,order_list_id:text:YES,order_side:text:NO,order_type:text:NO,parent_order_id:text:YES,position_id:text:YES,price:text:YES,quantity:text:NO,slippage:numeric:YES,status:text:NO,strategy_id:text:NO,tags:_text:YES,time_in_force:text:NO,trader_id:text:NO,trailing_offset:text:YES,trailing_offset_type:text:YES,trigger_instrument_id:text:YES,trigger_price:text:YES,trigger_type:text:YES,ts_init:text:NO,ts_last:text:NO,updated_at:timestamptz:YES,venue_order_id:text:YES",
+    ),
+    (
+        "order_event",
+        "account_id:text:YES,activation_price:text:YES,client_id:text:YES,client_order_id:text:NO,commission:text:YES,contingency_type:text:YES,created_at:timestamptz:YES,currency:text:YES,display_qty:text:YES,emulation_trigger:text:YES,exec_algorithm_id:text:YES,exec_algorithm_params:jsonb:YES,exec_spawn_id:text:YES,expire_time:text:YES,id:text:NO,instrument_id:text:YES,kind:text:NO,last_px:text:YES,last_qty:text:YES,limit_offset:text:YES,linked_order_ids:_text:YES,liquidity_side:text:YES,order_list_id:text:YES,order_side:text:YES,order_type:text:YES,parent_order_id:text:YES,position_id:text:YES,post_only:bool:YES,price:text:YES,quantity:text:YES,quote_quantity:bool:YES,reason:text:YES,reconciliation:bool:YES,reduce_only:bool:YES,strategy_id:text:NO,tags:_text:YES,time_in_force:text:YES,trade_id:text:YES,trader_id:text:NO,trailing_offset:text:YES,trailing_offset_type:trailing_offset_type:YES,trigger_instrument_id:text:YES,trigger_price:text:YES,trigger_type:text:YES,ts_event:text:NO,ts_init:text:NO,updated_at:timestamptz:YES,venue_order_id:text:YES",
+    ),
+    (
+        "order_position_index",
+        "client_order_id:text:NO,created_at:timestamptz:YES,position_id:text:NO,trader_id:text:NO,updated_at:timestamptz:YES",
+    ),
+    (
+        "position_event",
+        "account_id:text:NO,client_order_id:text:NO,commission:text:YES,created_at:timestamptz:YES,currency:text:YES,event_sequence:int8:NO,id:text:NO,instrument_id:text:YES,kind:text:NO,last_px:text:NO,last_qty:text:NO,liquidity_side:text:NO,order_side:text:NO,order_type:text:NO,position_id:text:NO,strategy_id:text:NO,trade_id:text:NO,trader_id:text:NO,ts_event:text:NO,ts_init:text:NO,updated_at:timestamptz:YES,venue_order_id:text:NO",
+    ),
+    (
+        "position",
+        "account_id:text:NO,avg_px_close:float8:YES,avg_px_open:float8:NO,base_currency:text:YES,closing_order_id:text:YES,commissions:_text:YES,created_at:timestamptz:YES,duration_ns:text:YES,entry:text:NO,id:text:NO,instrument_id:text:YES,opening_order_id:text:NO,peak_qty:text:NO,quantity:text:NO,quote_currency:text:NO,realized_pnl:text:YES,realized_return:float8:YES,replay_state:jsonb:YES,settlement_currency:text:NO,side:text:NO,signed_qty:float8:NO,strategy_id:text:NO,trader_id:text:NO,ts_closed:text:YES,ts_init:text:NO,ts_last:text:NO,ts_opened:text:NO,unrealized_pnl:text:YES,updated_at:timestamptz:YES",
+    ),
+    (
+        "account_event",
+        "account_id:text:YES,balances:jsonb:YES,base_currency:text:YES,created_at:timestamptz:YES,id:text:NO,is_reported:bool:YES,kind:text:NO,margins:jsonb:YES,trader_id:text:NO,ts_event:text:NO,ts_init:text:NO,updated_at:timestamptz:YES",
+    ),
+    (
+        "trade",
+        "aggressor_side:aggressor_side:YES,created_at:timestamptz:YES,id:int8:NO,instrument_id:text:YES,price:text:NO,quantity:text:NO,trader_id:text:NO,ts_event:text:NO,ts_init:text:NO,updated_at:timestamptz:YES,venue_trade_id:text:YES",
+    ),
+    (
+        "quote",
+        "ask_price:text:NO,ask_size:text:NO,bid_price:text:NO,bid_size:text:NO,created_at:timestamptz:YES,id:int8:NO,instrument_id:text:YES,trader_id:text:NO,ts_event:text:NO,ts_init:text:NO,updated_at:timestamptz:YES",
+    ),
+    (
+        "bar",
+        "aggregation_source:aggregation_source:NO,bar_aggregation:bar_aggregation:NO,close:text:NO,created_at:timestamptz:YES,high:text:NO,id:int8:NO,instrument_id:text:YES,low:text:NO,open:text:NO,price_type:price_type:NO,step:int4:NO,trader_id:text:NO,ts_event:text:NO,ts_init:text:NO,updated_at:timestamptz:YES,volume:text:NO",
+    ),
+    (
+        "signal",
+        "created_at:timestamptz:YES,id:int8:NO,name:text:NO,trader_id:text:NO,ts_event:text:NO,ts_init:text:NO,updated_at:timestamptz:YES,value:text:NO",
+    ),
+    (
+        "custom",
+        "created_at:timestamptz:YES,data_type:text:NO,id:int8:NO,identifier:text:NO,metadata:jsonb:NO,trader_id:text:NO,ts_event:text:NO,ts_init:text:NO,updated_at:timestamptz:YES,value:jsonb:NO",
+    ),
+];
+
+const CACHE_SHAPE_SQL: &str = "SELECT t.relname::text,
+    (SELECT data_type || ':' || is_nullable FROM information_schema.columns
+     WHERE table_schema='public' AND table_name=t.relname AND column_name='trader_id'),
+    COALESCE((SELECT string_agg(a.attname,',' ORDER BY array_position(c.conkey,a.attnum))
+     FROM pg_constraint c JOIN pg_attribute a ON a.attrelid=c.conrelid AND a.attnum=ANY(c.conkey)
+     WHERE c.conrelid=t.oid AND c.contype='p'),''),
+    ARRAY(SELECT concat(
+        array_to_string(ARRAY(SELECT a.attname::text FROM pg_attribute a
+            WHERE a.attrelid=c.conrelid AND a.attnum=ANY(c.conkey)
+            ORDER BY array_position(c.conkey,a.attnum)),','),'->',target.relname,'(',
+        array_to_string(ARRAY(SELECT a.attname::text FROM pg_attribute a
+            WHERE a.attrelid=c.confrelid AND a.attnum=ANY(c.confkey)
+            ORDER BY array_position(c.confkey,a.attnum)),','),'):',c.confdeltype)
+        FROM pg_constraint c JOIN pg_class target ON target.oid=c.confrelid
+        WHERE c.conrelid=t.oid AND c.contype='f' ORDER BY 1),
+    (SELECT string_agg(column_name || ':' || udt_name || ':' || is_nullable,',' ORDER BY column_name COLLATE \"C\")
+     FROM information_schema.columns WHERE table_schema='public' AND table_name=t.relname)
+    FROM pg_class t JOIN pg_namespace n ON n.oid=t.relnamespace
+    WHERE n.nspname='public' AND t.relkind='r'";
+const CACHE_REPLAY_INDEX_SQL: &str =
+    "SELECT string_agg(a.attname,',' ORDER BY array_position(i.indkey::smallint[],a.attnum))
+    FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid
+    JOIN pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=ANY(i.indkey)
+    WHERE c.oid=to_regclass('public.idx_position_event_position_id')";
+
+fn validate_cache_schema(
+    tables: &[CacheTableShape],
+    replay_index: Option<&str>,
+    owned: bool,
+) -> anyhow::Result<()> {
+    let expected = if owned {
+        OWNED_CACHE_TABLES
+    } else {
+        LEGACY_CACHE_TABLES
+    };
+    for (name, owner, key, foreign_keys) in expected {
+        let table = tables
+            .iter()
+            .find(|table| table.0 == *name)
+            .ok_or_else(|| anyhow::anyhow!("cache table {name} is missing"))?;
+        let columns = if owned {
+            OWNED_CACHE_COLUMNS
+        } else {
+            LEGACY_CACHE_COLUMNS
+        };
+        anyhow::ensure!(
+            columns
+                .iter()
+                .any(|(table_name, shape)| *table_name == *name && table.4 == *shape),
+            "cache table {name} has incompatible columns"
+        );
+        let mut found_foreign_keys = table.3.iter().map(String::as_str).collect::<Vec<_>>();
+        found_foreign_keys.sort_unstable();
+        if table.1.as_deref() != *owner || table.2 != *key || found_foreign_keys != *foreign_keys {
+            anyhow::bail!(
+                "cache table {name} has an incompatible {} ownership schema",
+                if owned { "st.47" } else { "st.46" }
+            );
+        }
+    }
+    let expected_index = if owned {
+        "trader_id,position_id,event_sequence"
+    } else {
+        "position_id,event_sequence"
+    };
+    anyhow::ensure!(
+        replay_index == Some(expected_index),
+        "position replay index has an incompatible ownership schema"
+    );
+    Ok(())
+}
+
+pub(crate) async fn check_cache_ownership_schema(pool: &PgPool) -> anyhow::Result<()> {
+    let tables = sqlx::query_as::<_, CacheTableShape>(CACHE_SHAPE_SQL)
+        .fetch_all(pool)
+        .await?;
+    let replay_index: Option<String> = sqlx::query_scalar(CACHE_REPLAY_INDEX_SQL)
+        .fetch_one(pool)
+        .await?;
+    validate_cache_schema(&tables, replay_index.as_deref(), true)
+}
+
+#[derive(Debug, Clone)]
+struct LegacyCacheRow {
+    table: String,
+    key: String,
+    owner: Option<TraderId>,
+    dependencies: Vec<(String, String)>,
+    history: Option<(String, String)>,
+}
+
+type CacheOwnerMap = BTreeMap<(String, String), BTreeSet<String>>;
+
+fn cache_owner_assignments(manifest: &[CacheOwnerAssignment]) -> anyhow::Result<CacheOwnerMap> {
+    let mut assignments = BTreeMap::new();
+    for entry in manifest {
+        anyhow::ensure!(
+            LEGACY_CACHE_TABLES.iter().any(|row| row.0 == entry.table)
+                && entry.table != "general"
+                && entry.table != "trader",
+            "unknown or already-owned cache table {:?}",
+            entry.table
+        );
+        anyhow::ensure!(
+            !entry.traders.is_empty(),
+            "empty owners for {} {:?}",
+            entry.table,
+            entry.key
+        );
+        let mut owners = BTreeSet::new();
+        for owner in &entry.traders {
+            TraderId::new_checked(owner)?;
+            anyhow::ensure!(
+                owners.insert(owner.clone()),
+                "duplicate owner {owner} for {} {:?}",
+                entry.table,
+                entry.key
+            );
+        }
+        anyhow::ensure!(
+            assignments
+                .insert((entry.table.clone(), entry.key.clone()), owners)
+                .is_none(),
+            "duplicate cache ownership entry for {} {:?}",
+            entry.table,
+            entry.key
+        );
+    }
+    Ok(assignments)
+}
+
+fn plan_cache_owners(
+    rows: &[LegacyCacheRow],
+    manifest: &[CacheOwnerAssignment],
+) -> anyhow::Result<String> {
+    let mut assignments = cache_owner_assignments(manifest)?;
+    let mut effective = BTreeMap::new();
+    let mut histories: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+    for row in rows {
+        let address = (row.table.clone(), row.key.clone());
+        let owners = if let Some(owner) = row.owner {
+            anyhow::ensure!(
+                !assignments.contains_key(&address),
+                "owner override for {} {:?}",
+                row.table,
+                row.key
+            );
+            if let Some(history) = &row.history {
+                histories
+                    .entry(history.clone())
+                    .or_default()
+                    .insert(owner.to_string());
+            }
+            BTreeSet::from([owner.to_string()])
+        } else {
+            assignments
+                .remove(&address)
+                .ok_or_else(|| anyhow::anyhow!("missing owners for {} {:?}", row.table, row.key))?
+        };
+        anyhow::ensure!(
+            effective.insert(address, owners).is_none(),
+            "duplicate legacy primary key for {} {:?}",
+            row.table,
+            row.key
+        );
+    }
+    anyhow::ensure!(
+        assignments.is_empty(),
+        "extra cache ownership entries: {:?}",
+        assignments.keys().collect::<Vec<_>>()
+    );
+    let mut result = Vec::new();
+    for row in rows {
+        let owners = &effective[&(row.table.clone(), row.key.clone())];
+        if row.owner.is_none()
+            && let Some(history) = &row.history
+            && let Some(existing) = histories.get(history)
+        {
+            anyhow::ensure!(
+                owners.is_subset(existing),
+                "conflicting owners for {} history {:?}",
+                history.0,
+                history.1
+            );
+        }
+        for owner in owners {
+            for dependency in &row.dependencies {
+                anyhow::ensure!(
+                    effective
+                        .get(dependency)
+                        .is_some_and(|owners| owners.contains(owner)),
+                    "{} {:?} owned by {owner} requires {} {:?} with that owner",
+                    row.table,
+                    row.key,
+                    dependency.0,
+                    dependency.1
+                );
+            }
+            result
+                .push(serde_json::json!({"table_name":row.table,"key":row.key,"trader_id":owner}));
+        }
+    }
+    Ok(serde_json::to_string(&result)?)
+}
+
+#[async_trait::async_trait]
+trait CacheMigrationConnection {
+    async fn check_legacy_cache(&mut self) -> anyhow::Result<()>;
+    async fn cache_rows(&mut self) -> anyhow::Result<Vec<LegacyCacheRow>>;
+    async fn execute_cache_migration(
+        &mut self,
+        statement: &str,
+        manifest: Option<&str>,
+    ) -> anyhow::Result<()>;
+}
+
+#[async_trait::async_trait]
+impl CacheMigrationConnection for PgConnection {
+    async fn check_legacy_cache(&mut self) -> anyhow::Result<()> {
+        let tables = sqlx::query_as::<_, CacheTableShape>(CACHE_SHAPE_SQL)
+            .fetch_all(&mut *self)
+            .await?;
+        let replay_index: Option<String> = sqlx::query_scalar(CACHE_REPLAY_INDEX_SQL)
+            .fetch_one(self)
+            .await?;
+        validate_cache_schema(&tables, replay_index.as_deref(), false)
+    }
+
+    async fn cache_rows(&mut self) -> anyhow::Result<Vec<LegacyCacheRow>> {
+        let mut rows = Vec::new();
+        for (table, owner, key, _) in LEGACY_CACHE_TABLES {
+            if *table == "general" || *table == "trader" {
+                continue;
+            }
+            let owner_column = if owner.is_some() {
+                "trader_id"
+            } else {
+                "NULL::text"
+            };
+            let dependencies: &[(&str, &str)] = match *table {
+                "instrument" => &[
+                    ("base_currency", "currency"),
+                    ("quote_currency", "currency"),
+                    ("settlement_currency", "currency"),
+                ],
+                "order" | "position" | "trade" | "quote" | "bar" => {
+                    &[("instrument_id", "instrument")]
+                }
+                "order_event" => &[
+                    ("instrument_id", "instrument"),
+                    ("client_id", "client"),
+                    ("currency", "currency"),
+                ],
+                "position_event" => &[("instrument_id", "instrument"), ("currency", "currency")],
+                "account_event" => &[("account_id", "account"), ("base_currency", "currency")],
+                _ => &[],
+            };
+            let columns = dependencies
+                .iter()
+                .map(|(column, _)| format!("{column}::text"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let columns = if columns.is_empty() {
+                "ARRAY[]::text[]".to_string()
+            } else {
+                format!("ARRAY[{columns}]")
+            };
+            let history_column = match *table {
+                "order" | "order_event" => "client_order_id",
+                "position" => "id",
+                "position_event" => "position_id",
+                _ => "NULL::text",
+            };
+            let statement = format!(
+                "SELECT \"{key}\"::text,{owner_column},{columns},{history_column} FROM public.\"{table}\""
+            );
+            let inventory: Vec<(String, Option<String>, Vec<Option<String>>, Option<String>)> =
+                sqlx::query_as(AssertSqlSafe(statement))
+                    .fetch_all(&mut *self)
+                    .await?;
+            for (key, owner, values, history) in inventory {
+                let dependencies = dependencies
+                    .iter()
+                    .zip(values)
+                    .filter_map(|((_, target), key)| key.map(|key| ((*target).to_string(), key)))
+                    .collect();
+                let history = history.map(|key| {
+                    (
+                        if table.starts_with("order") {
+                            "order"
+                        } else {
+                            "position"
+                        }
+                        .to_string(),
+                        key,
+                    )
+                });
+                rows.push(LegacyCacheRow {
+                    table: (*table).to_string(),
+                    key,
+                    owner: owner.map(TraderId::new_checked).transpose()?,
+                    dependencies,
+                    history,
+                });
+            }
+        }
+        Ok(rows)
+    }
+
+    async fn execute_cache_migration(
+        &mut self,
+        statement: &str,
+        manifest: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let mut query = sqlx::query(AssertSqlSafe(statement));
+        if let Some(manifest) = manifest {
+            query = query.bind(manifest);
+        }
+        query.execute(self).await?;
+        Ok(())
+    }
+}
+
+/// Assigns explicit owners to the st.46 cache schema in one transaction.
+///
+/// # Errors
+///
+/// Rejects incompatible schemas, incomplete assignments and missing owned dependencies.
+pub async fn migrate_cache_owners(
+    connection: &mut PgConnection,
+    owners: &[CacheOwnerAssignment],
+) -> anyhow::Result<()> {
+    migrate_cache_owners_on(connection, owners).await
+}
+
+async fn migrate_cache_owners_on(
+    connection: &mut impl CacheMigrationConnection,
+    owners: &[CacheOwnerAssignment],
+) -> anyhow::Result<()> {
+    connection.check_legacy_cache().await?;
+    connection.execute_cache_migration("BEGIN;", None).await?;
+    let result = async {
+        let statements = split_sql_statements(include_str!(
+            "../../../../schema/sql/migrations/20261218_cache_owners.sql"
+        ));
+        connection
+            .execute_cache_migration(&statements[0], None)
+            .await?;
+        connection.check_legacy_cache().await?;
+        let rows = connection.cache_rows().await?;
+        let manifest = plan_cache_owners(&rows, owners)?;
+        for statement in statements.iter().skip(1) {
+            let parameter = statement
+                .starts_with("INSERT INTO cache_owner_map")
+                .then_some(manifest.as_str());
+            connection
+                .execute_cache_migration(statement, parameter)
+                .await?;
+        }
+        connection.execute_cache_migration("COMMIT;", None).await
+    }
+    .await;
+    if let Err(original) = result {
+        if let Err(error) = connection.execute_cache_migration("ROLLBACK;", None).await {
+            anyhow::bail!("{original:#}; rollback failed: {error}");
+        }
+        return Err(original);
+    }
+    Ok(())
+}
+
 /// Drops the Postgres database with the given name using the provided connection pool.
 ///
 /// # Errors
@@ -794,6 +1505,324 @@ pub async fn drop_postgres(pg: &PgPool, database: String) -> anyhow::Result<()> 
 
 #[cfg(test)]
 mod tests {
+
+    fn cache_row(table: &str, key: &str, owner: Option<&str>) -> LegacyCacheRow {
+        LegacyCacheRow {
+            table: table.to_string(),
+            key: key.to_string(),
+            owner: owner.map(TraderId::from),
+            dependencies: Vec::new(),
+            history: None,
+        }
+    }
+
+    fn cache_assignment(table: &str, key: &str, traders: &[&str]) -> CacheOwnerAssignment {
+        CacheOwnerAssignment {
+            table: table.to_string(),
+            key: key.to_string(),
+            traders: traders.iter().map(|value| (*value).to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn cache_owner_planner_preserves_owned_rows_and_copies_shared_rows() {
+        let mut event = cache_row("position_event", "101", Some("A-001"));
+        event
+            .dependencies
+            .push(("instrument".to_string(), "same-id".to_string()));
+        let mut second = event.clone();
+        second.key = "102".to_string();
+        let rows = vec![cache_row("instrument", "same-id", None), event, second];
+        let manifest = vec![cache_assignment(
+            "instrument",
+            "same-id",
+            &["A-001", "B-001"],
+        )];
+        let result: Vec<serde_json::Value> =
+            serde_json::from_str(&plan_cache_owners(&rows, &manifest).unwrap()).unwrap();
+        assert_eq!(result.len(), 4);
+        assert!(result.contains(
+            &serde_json::json!({"table_name":"position_event","key":"101","trader_id":"A-001"})
+        ));
+        assert!(result.contains(
+            &serde_json::json!({"table_name":"position_event","key":"102","trader_id":"A-001"})
+        ));
+        assert!(result.contains(
+            &serde_json::json!({"table_name":"instrument","key":"same-id","trader_id":"B-001"})
+        ));
+        assert_eq!(rows[0].owner, None);
+        assert_eq!(rows[1].owner, Some(TraderId::from("A-001")));
+    }
+
+    #[test]
+    fn cache_owner_planner_rejects_missing_extra_invalid_duplicate_and_conflicting_claims() {
+        let row = cache_row("currency", "USD", None);
+        let good = cache_assignment("currency", "USD", &["A-001"]);
+        let invalid = vec![
+            vec![],
+            vec![cache_assignment("currency", "extra", &["A-001"])],
+            vec![cache_assignment("currency", "USD", &[])],
+            vec![cache_assignment("currency", "USD", &["invalid"])],
+            vec![cache_assignment("currency", "USD", &["A-001", "A-001"])],
+            vec![good.clone(), good.clone()],
+            vec![cache_assignment("unknown", "USD", &["A-001"])],
+            vec![good, cache_assignment("general", "document", &["A-001"])],
+        ];
+        for manifest in invalid {
+            assert!(plan_cache_owners(std::slice::from_ref(&row), &manifest).is_err());
+        }
+        assert!(
+            plan_cache_owners(
+                &[cache_row("order", "id", Some("A-001"))],
+                &[cache_assignment("order", "id", &["B-001"])]
+            )
+            .is_err()
+        );
+        let mut event = cache_row("order_event", "event-1", Some("A-001"));
+        event.history = Some(("order".to_string(), "order-id".to_string()));
+        let mut unowned = event.clone();
+        unowned.owner = None;
+        unowned.key = "event-2".to_string();
+        assert!(
+            plan_cache_owners(
+                &[event, unowned],
+                &[cache_assignment("order_event", "event-2", &["B-001"])]
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn cache_owner_planner_requires_dependency_closure_for_each_copy() {
+        let mut event = cache_row("account_event", "event", None);
+        event
+            .dependencies
+            .push(("account".to_string(), "account".to_string()));
+        let rows = vec![cache_row("account", "account", None), event];
+        let manifest = vec![
+            cache_assignment("account", "account", &["A-001"]),
+            cache_assignment("account_event", "event", &["A-001", "B-001"]),
+        ];
+        assert!(
+            plan_cache_owners(&rows, &manifest)
+                .unwrap_err()
+                .to_string()
+                .contains("requires account")
+        );
+        let manifest = vec![
+            cache_assignment("account", "account", &["A-001", "B-001"]),
+            cache_assignment("account_event", "event", &["A-001", "B-001"]),
+        ];
+        assert!(plan_cache_owners(&rows, &manifest).is_ok());
+    }
+
+    fn cache_schema_tables(expected: &[ExpectedCacheTable], owned: bool) -> Vec<CacheTableShape> {
+        expected
+            .iter()
+            .map(|(table, owner, key, fks)| {
+                (
+                    (*table).to_string(),
+                    owner.map(str::to_string),
+                    (*key).to_string(),
+                    fks.iter().map(|fk| (*fk).to_string()).collect(),
+                    (if owned {
+                        OWNED_CACHE_COLUMNS
+                    } else {
+                        LEGACY_CACHE_COLUMNS
+                    })
+                    .iter()
+                    .find(|column| column.0 == *table)
+                    .unwrap()
+                    .1
+                    .to_string(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn cache_schema_validation_checks_all_owner_columns_keys_fks_and_replay_index() {
+        let legacy = cache_schema_tables(LEGACY_CACHE_TABLES, false);
+        let owned = cache_schema_tables(OWNED_CACHE_TABLES, true);
+        assert!(validate_cache_schema(&legacy, Some("position_id,event_sequence"), false).is_ok());
+        assert!(
+            validate_cache_schema(&owned, Some("trader_id,position_id,event_sequence"), true)
+                .is_ok()
+        );
+        assert!(
+            validate_cache_schema(&owned, Some("trader_id,position_id,event_sequence"), false)
+                .is_err()
+        );
+        assert!(validate_cache_schema(&legacy, Some("position_id,event_sequence"), true).is_err());
+        for index in 0..owned.len() {
+            let mut wrong = owned.clone();
+            wrong.remove(index);
+            assert!(
+                validate_cache_schema(&wrong, Some("trader_id,position_id,event_sequence"), true)
+                    .is_err()
+            );
+            let mut wrong = owned.clone();
+            wrong[index].2 = "incorrect_key".to_string();
+            assert!(
+                validate_cache_schema(&wrong, Some("trader_id,position_id,event_sequence"), true)
+                    .is_err()
+            );
+            let mut wrong = owned.clone();
+            wrong[index].1 = Some("text:YES".to_string());
+            assert!(
+                validate_cache_schema(&wrong, Some("trader_id,position_id,event_sequence"), true)
+                    .is_err()
+            );
+            let mut wrong = owned.clone();
+            wrong[index].3.push("incorrect_fk".to_string());
+            assert!(
+                validate_cache_schema(&wrong, Some("trader_id,position_id,event_sequence"), true)
+                    .is_err()
+            );
+        }
+        assert!(validate_cache_schema(&owned, None, true).is_err());
+        assert!(validate_cache_schema(&owned, Some("position_id,event_sequence"), true).is_err());
+    }
+
+    #[derive(Default)]
+    struct CacheMigrationDouble {
+        rows: Vec<LegacyCacheRow>,
+        statements: Vec<(String, Option<String>)>,
+        checks: Vec<usize>,
+        fail_check: Option<usize>,
+        fail_prefix: Option<&'static str>,
+        rollback_fails: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl CacheMigrationConnection for CacheMigrationDouble {
+        async fn check_legacy_cache(&mut self) -> anyhow::Result<()> {
+            self.checks.push(self.statements.len());
+            anyhow::ensure!(
+                self.fail_check != Some(self.checks.len()),
+                "st.46 ownership schema required"
+            );
+            Ok(())
+        }
+        async fn cache_rows(&mut self) -> anyhow::Result<Vec<LegacyCacheRow>> {
+            Ok(self.rows.clone())
+        }
+        async fn execute_cache_migration(
+            &mut self,
+            statement: &str,
+            manifest: Option<&str>,
+        ) -> anyhow::Result<()> {
+            self.statements
+                .push((statement.to_string(), manifest.map(str::to_string)));
+            anyhow::ensure!(
+                !(statement == "ROLLBACK;" && self.rollback_fails),
+                "rollback refused"
+            );
+            if self
+                .fail_prefix
+                .is_some_and(|prefix| statement.starts_with(prefix))
+            {
+                return Err(anyhow::anyhow!("migration detail").context("query refused"));
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn cache_owner_migration_locks_revalidates_plans_then_commits() {
+        let mut connection = CacheMigrationDouble {
+            rows: vec![cache_row("currency", "USD", None)],
+            ..Default::default()
+        };
+        migrate_cache_owners_on(
+            &mut connection,
+            &[cache_assignment("currency", "USD", &["A-001", "B-001"])],
+        )
+        .await
+        .unwrap();
+        assert_eq!(connection.checks, vec![0, 2]);
+        assert_eq!(connection.statements[0].0, "BEGIN;");
+        assert_eq!(
+            connection.statements[1].0,
+            "LOCK TABLE public.\"account\", public.\"account_event\", public.\"bar\", public.\"client\", public.\"currency\", public.\"custom\", public.\"general\", public.\"instrument\", public.\"order\", public.\"order_event\", public.\"order_position_index\", public.\"position\", public.\"position_event\", public.\"quote\", public.\"signal\", public.\"strategy\", public.\"trade\", public.\"trader\" IN ACCESS EXCLUSIVE MODE;"
+        );
+        let bound = connection
+            .statements
+            .iter()
+            .filter_map(|(_, manifest)| manifest.as_ref())
+            .collect::<Vec<_>>();
+        assert_eq!(bound.len(), 1);
+        let manifest: Vec<serde_json::Value> = serde_json::from_str(bound[0]).unwrap();
+        assert_eq!(manifest.len(), 2);
+        assert_eq!(connection.statements.last().unwrap().0, "COMMIT;");
+        assert_eq!(connection.rows[0].key, "USD");
+    }
+
+    #[tokio::test]
+    async fn cache_owner_migration_preserves_errors_and_rolls_back_every_failure() {
+        for prefix in [
+            "BEGIN;",
+            "LOCK TABLE",
+            "CREATE TEMP TABLE cache_old_",
+            "ALTER TABLE",
+            "COMMIT;",
+        ] {
+            let mut connection = CacheMigrationDouble {
+                fail_prefix: Some(prefix),
+                ..Default::default()
+            };
+            let error = migrate_cache_owners_on(&mut connection, &[])
+                .await
+                .unwrap_err();
+            assert_eq!(format!("{error:#}"), "query refused: migration detail");
+            assert_eq!(
+                connection.statements.last().unwrap().0,
+                if prefix == "BEGIN;" {
+                    "BEGIN;"
+                } else {
+                    "ROLLBACK;"
+                }
+            );
+        }
+        for check in [1, 2] {
+            let mut connection = CacheMigrationDouble {
+                fail_check: Some(check),
+                ..Default::default()
+            };
+            assert!(migrate_cache_owners_on(&mut connection, &[]).await.is_err());
+            if check == 1 {
+                assert!(connection.statements.is_empty());
+            } else {
+                assert_eq!(connection.statements.last().unwrap().0, "ROLLBACK;");
+            }
+        }
+        let mut connection = CacheMigrationDouble {
+            rows: vec![cache_row("currency", "USD", None)],
+            ..Default::default()
+        };
+        assert!(
+            migrate_cache_owners_on(&mut connection, &[])
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("missing owners")
+        );
+        assert_eq!(connection.statements.len(), 3);
+        assert_eq!(connection.statements.last().unwrap().0, "ROLLBACK;");
+        let mut connection = CacheMigrationDouble {
+            fail_prefix: Some("ALTER TABLE"),
+            rollback_fails: true,
+            ..Default::default()
+        };
+        let error = migrate_cache_owners_on(&mut connection, &[])
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "query refused: migration detail; rollback failed: rollback refused"
+        );
+    }
+
     use rstest::rstest;
 
     use super::*;

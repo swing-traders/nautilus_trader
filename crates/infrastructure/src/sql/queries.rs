@@ -255,6 +255,518 @@ async fn all_general_keys_on(
     Ok(keys)
 }
 
+#[derive(Debug, Clone, Copy)]
+struct CacheOwnedQuery {
+    statement: &'static str,
+    trader_id: TraderId,
+}
+
+fn add_currency_query(trader_id: TraderId) -> CacheOwnedQuery {
+    CacheOwnedQuery {
+        statement: "INSERT INTO currency (trader_id, id, precision, iso4217, name, currency_type) VALUES ($1, $2, $3, $4, $5, $6::currency_type) ON CONFLICT (trader_id, id) DO NOTHING",
+        trader_id,
+    }
+}
+
+fn load_currencies_query(trader_id: TraderId) -> CacheOwnedQuery {
+    CacheOwnedQuery {
+        statement: "SELECT * FROM currency WHERE trader_id = $1 ORDER BY id ASC",
+        trader_id,
+    }
+}
+
+fn load_currency_query(trader_id: TraderId) -> CacheOwnedQuery {
+    CacheOwnedQuery {
+        statement: "SELECT * FROM currency WHERE trader_id = $1 AND id = $2",
+        trader_id,
+    }
+}
+
+fn add_instrument_query(trader_id: TraderId) -> CacheOwnedQuery {
+    CacheOwnedQuery {
+        statement: r#"
+            INSERT INTO "instrument" (
+                trader_id, id, kind, raw_symbol, base_currency, underlying, quote_currency, settlement_currency, isin, asset_class, exchange,
+                strategy_type, multiplier, option_kind, is_inverse, strike_price, activation_ns, expiration_ns, price_precision, size_precision,
+                price_increment, size_increment, maker_fee, taker_fee, margin_init, margin_maint, lot_size, max_quantity, min_quantity, max_notional,
+                min_notional, max_price, min_price, ts_init, ts_event, created_at, updated_at
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::asset_class, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+            ON CONFLICT (trader_id, id)
+            DO UPDATE
+            SET
+                kind = $3, raw_symbol = $4, base_currency= $5, underlying = $6, quote_currency = $7, settlement_currency = $8, isin = $9, asset_class = $10, exchange = $11,
+                 strategy_type = $12, multiplier = $13, option_kind = $14, is_inverse = $15, strike_price = $16, activation_ns = $17, expiration_ns = $18 , price_precision = $19, size_precision = $20,
+                 price_increment = $21, size_increment = $22, maker_fee = $23, taker_fee = $24, margin_init = $25, margin_maint = $26, lot_size = $27, max_quantity = $28,
+                 min_quantity = $29, max_notional = $30, min_notional = $31, max_price = $32, min_price = $33, ts_init = $34,  ts_event = $35, updated_at = CURRENT_TIMESTAMP
+            "#,
+        trader_id,
+    }
+}
+
+fn load_instrument_query(trader_id: TraderId) -> CacheOwnedQuery {
+    CacheOwnedQuery {
+        statement: "SELECT * FROM instrument WHERE trader_id = $1 AND id = $2",
+        trader_id,
+    }
+}
+
+fn load_instruments_query(trader_id: TraderId) -> CacheOwnedQuery {
+    CacheOwnedQuery {
+        statement: "SELECT * FROM instrument WHERE trader_id = $1",
+        trader_id,
+    }
+}
+
+fn add_order_snapshot_query(trader_id: TraderId) -> CacheOwnedQuery {
+    CacheOwnedQuery {
+        statement: r#"
+            INSERT INTO "order" (
+                id, trader_id, strategy_id, instrument_id, client_order_id, venue_order_id, position_id,
+                account_id, last_trade_id, order_type, order_side, quantity, price, trigger_price,
+                trigger_type, limit_offset, trailing_offset, trailing_offset_type, time_in_force,
+                expire_time, filled_qty, liquidity_side, avg_px, slippage, commissions, status,
+                is_post_only, is_reduce_only, is_quote_quantity, display_qty, emulation_trigger,
+                trigger_instrument_id, contingency_type, order_list_id, linked_order_ids,
+                parent_order_id, exec_algorithm_id, exec_algorithm_params, exec_spawn_id, tags, init_id, ts_init, ts_last,
+                activation_price, created_at, updated_at
+            ) VALUES (
+                $1, $2, $3, $4, $1, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16,
+                $17::TRAILING_OFFSET_TYPE, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28,
+                $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43,
+                CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+            )
+            ON CONFLICT (trader_id, id)
+            DO UPDATE SET
+                trader_id = $2,
+                strategy_id = $3,
+                instrument_id = $4,
+                venue_order_id = $5,
+                position_id = $6,
+                account_id = $7,
+                last_trade_id = $8,
+                order_type = $9,
+                order_side = $10,
+                quantity = $11,
+                price = $12,
+                trigger_price = $13,
+                trigger_type = $14,
+                limit_offset = $15,
+                trailing_offset = $16,
+                trailing_offset_type = $17::TRAILING_OFFSET_TYPE,
+                time_in_force = $18,
+                expire_time = $19,
+                filled_qty = $20,
+                liquidity_side = $21,
+                avg_px = $22,
+                slippage = $23,
+                commissions = $24,
+                status = $25,
+                is_post_only = $26,
+                is_reduce_only = $27,
+                is_quote_quantity = $28,
+                display_qty = $29,
+                emulation_trigger = $30,
+                trigger_instrument_id = $31,
+                contingency_type = $32,
+                order_list_id = $33,
+                linked_order_ids = $34,
+                parent_order_id = $35,
+                exec_algorithm_id = $36,
+                exec_algorithm_params = $37,
+                exec_spawn_id = $38,
+                tags = $39,
+                init_id = $40,
+                ts_init = $41,
+                ts_last = $42,
+                activation_price = $43,
+                updated_at = CURRENT_TIMESTAMP
+        "#,
+        trader_id,
+    }
+}
+
+fn load_order_snapshot_query(trader_id: TraderId) -> CacheOwnedQuery {
+    CacheOwnedQuery {
+        statement: r#"SELECT * FROM "order" WHERE trader_id = $1 AND client_order_id = $2"#,
+        trader_id,
+    }
+}
+
+fn add_position_snapshot_query(trader_id: TraderId) -> CacheOwnedQuery {
+    CacheOwnedQuery {
+        statement: r#"
+            INSERT INTO "position" (
+                id, trader_id, strategy_id, instrument_id, account_id, opening_order_id, closing_order_id, entry, side, signed_qty, quantity, peak_qty,
+                quote_currency, base_currency, settlement_currency, avg_px_open, avg_px_close, realized_return, realized_pnl, unrealized_pnl, commissions,
+                duration_ns, ts_opened, ts_closed, ts_init, ts_last, replay_state, created_at, updated_at
+            ) VALUES (
+                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20,
+                $21, $22, $23, $24, $25, $26, $27, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+            )
+            ON CONFLICT (trader_id, id)
+            DO UPDATE
+            SET
+                trader_id = $2, strategy_id = $3, instrument_id = $4, account_id = $5, opening_order_id = $6, closing_order_id = $7, entry = $8, side = $9, signed_qty = $10, quantity = $11,
+                peak_qty = $12, quote_currency = $13, base_currency = $14, settlement_currency = $15, avg_px_open = $16, avg_px_close = $17, realized_return = $18, realized_pnl = $19, unrealized_pnl = $20,
+                commissions = $21, duration_ns = $22, ts_opened = $23, ts_closed = $24, ts_init = $25, ts_last = $26,
+                replay_state = $27, updated_at = CURRENT_TIMESTAMP
+        "#,
+        trader_id,
+    }
+}
+
+fn load_position_snapshot_query(trader_id: TraderId) -> CacheOwnedQuery {
+    CacheOwnedQuery {
+        statement: r#"SELECT * FROM "position" WHERE trader_id = $1 AND id = $2"#,
+        trader_id,
+    }
+}
+
+fn check_if_order_initialized_exists_query(trader_id: TraderId) -> CacheOwnedQuery {
+    CacheOwnedQuery {
+        statement: r#"
+            SELECT EXISTS(SELECT 1 FROM "order_event" WHERE trader_id = $1 AND client_order_id = $2 AND kind = 'OrderInitialized')
+        "#,
+        trader_id,
+    }
+}
+
+fn check_if_account_event_exists_query(trader_id: TraderId) -> CacheOwnedQuery {
+    CacheOwnedQuery {
+        statement: r#"
+            SELECT EXISTS(SELECT 1 FROM "account_event" WHERE trader_id = $1 AND account_id = $2)
+        "#,
+        trader_id,
+    }
+}
+
+fn add_order_event_client_query(trader_id: TraderId) -> CacheOwnedQuery {
+    CacheOwnedQuery {
+        statement: r#"
+                INSERT INTO "client" (trader_id, id) VALUES ($1, $2) ON CONFLICT (trader_id, id) DO NOTHING
+            "#,
+        trader_id,
+    }
+}
+
+fn add_order_event_query(trader_id: TraderId) -> CacheOwnedQuery {
+    CacheOwnedQuery {
+        statement: r#"
+            INSERT INTO "order_event" (
+                id, kind, client_order_id, order_type, order_side, trader_id, client_id, reason, strategy_id, instrument_id, trade_id, currency, quantity, time_in_force, liquidity_side,
+                post_only, reduce_only, quote_quantity, reconciliation, price, last_px, last_qty, trigger_price, trigger_type, limit_offset, trailing_offset,
+                trailing_offset_type, expire_time, display_qty, emulation_trigger, trigger_instrument_id, contingency_type,
+                order_list_id, linked_order_ids, parent_order_id,
+                exec_algorithm_id, exec_spawn_id, venue_order_id, account_id, position_id, commission, ts_event, ts_init, activation_price, created_at, updated_at
+            ) VALUES (
+                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20,
+                $21, $22, $23, $24, $25, $26::trailing_offset_type, $27, $28, $29, $30, $31, $32, $33, $34,
+                $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+            )
+            ON CONFLICT (trader_id, id)
+            DO UPDATE
+            SET
+                kind = $2, client_order_id = $3, order_type = $4, order_side=$5, trader_id = $6, client_id = $7, reason = $8, strategy_id = $9, instrument_id = $10, trade_id = $11, currency = $12,
+                quantity = $13, time_in_force = $14, liquidity_side = $15, post_only = $16, reduce_only = $17, quote_quantity = $18, reconciliation = $19, price = $20, last_px = $21,
+                last_qty = $22, trigger_price = $23, trigger_type = $24, limit_offset = $25, trailing_offset = $26, trailing_offset_type = $27, expire_time = $28, display_qty = $29,
+                emulation_trigger = $30, trigger_instrument_id = $31, contingency_type = $32, order_list_id = $33, linked_order_ids = $34, parent_order_id = $35, exec_algorithm_id = $36,
+                exec_spawn_id = $37, venue_order_id = $38, account_id = $39, position_id = $40, commission = $41, ts_event = $42, ts_init = $43, activation_price = $44, updated_at = CURRENT_TIMESTAMP
+
+        "#,
+        trader_id,
+    }
+}
+
+fn load_order_events_query(trader_id: TraderId) -> CacheOwnedQuery {
+    CacheOwnedQuery {
+        statement: r#"SELECT * FROM "order_event" event WHERE trader_id = $1 AND event.client_order_id = $2 ORDER BY created_at ASC"#,
+        trader_id,
+    }
+}
+
+fn load_orders_query(trader_id: TraderId) -> CacheOwnedQuery {
+    CacheOwnedQuery {
+        statement: r#"
+            SELECT DISTINCT client_order_id FROM "order_event" WHERE trader_id = $1
+"#,
+        trader_id,
+    }
+}
+
+fn add_position_query(trader_id: TraderId) -> CacheOwnedQuery {
+    CacheOwnedQuery {
+        statement: r#"DELETE FROM "position_event" WHERE trader_id = $1 AND position_id = $2"#,
+        trader_id,
+    }
+}
+
+fn load_position_events_query(trader_id: TraderId) -> CacheOwnedQuery {
+    CacheOwnedQuery {
+        statement: r#"
+            SELECT *
+            FROM "position_event"
+            WHERE trader_id = $1 AND position_id = $2
+            ORDER BY event_sequence ASC
+        "#,
+        trader_id,
+    }
+}
+
+fn load_positions_query(trader_id: TraderId) -> CacheOwnedQuery {
+    CacheOwnedQuery {
+        statement: r#"
+            SELECT DISTINCT position_id
+            FROM "position_event"
+            WHERE trader_id = $1 ORDER BY position_id ASC
+        "#,
+        trader_id,
+    }
+}
+
+fn insert_position_event_query(trader_id: TraderId) -> CacheOwnedQuery {
+    CacheOwnedQuery {
+        statement: r#"
+            INSERT INTO "position_event" (
+                id, kind, trader_id, strategy_id, instrument_id, client_order_id, venue_order_id,
+                account_id, trade_id, currency, order_type, order_side, last_px, last_qty,
+                liquidity_side, position_id, commission, ts_event, ts_init, created_at, updated_at
+            ) VALUES (
+                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17,
+                $18, $19, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+            )
+        "#,
+        trader_id,
+    }
+}
+
+fn add_account_metadata_query(trader_id: TraderId) -> CacheOwnedQuery {
+    CacheOwnedQuery {
+        statement: r#"
+            INSERT INTO "account" (trader_id, id) VALUES ($1, $2) ON CONFLICT (trader_id, id) DO NOTHING
+        "#,
+        trader_id,
+    }
+}
+
+fn add_account_query(trader_id: TraderId) -> CacheOwnedQuery {
+    CacheOwnedQuery {
+        statement: r#"
+            INSERT INTO "account_event" (
+                trader_id, id, kind, account_id, base_currency, balances, margins, is_reported, ts_event, ts_init, created_at, updated_at
+            ) VALUES ($1,
+                $2, $3, $4, $5, $6, $7, $8, $9, $10, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+            )
+            ON CONFLICT (trader_id, id)
+            DO UPDATE
+            SET
+                kind = $3, account_id = $4, base_currency = $5, balances = $6, margins = $7, is_reported = $8,
+                ts_event = $9, ts_init = $10, updated_at = CURRENT_TIMESTAMP
+        "#,
+        trader_id,
+    }
+}
+
+fn load_account_events_query(trader_id: TraderId) -> CacheOwnedQuery {
+    CacheOwnedQuery {
+        statement: r#"SELECT * FROM "account_event" WHERE trader_id = $1 AND account_id = $2 ORDER BY created_at ASC"#,
+        trader_id,
+    }
+}
+
+fn load_accounts_query(trader_id: TraderId) -> CacheOwnedQuery {
+    CacheOwnedQuery {
+        statement: r#"
+            SELECT DISTINCT account_id FROM "account_event" WHERE trader_id = $1
+"#,
+        trader_id,
+    }
+}
+
+fn add_trade_query(trader_id: TraderId) -> CacheOwnedQuery {
+    CacheOwnedQuery {
+        statement: r#"
+            INSERT INTO "trade" (
+                trader_id, instrument_id, price, quantity, aggressor_side, venue_trade_id,
+                ts_event, ts_init, created_at, updated_at
+            ) VALUES ($1,
+                $2, $3, $4, $5::aggressor_side, $6, $7, $8, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+            )
+            ON CONFLICT (trader_id, id)
+            DO UPDATE
+            SET
+                instrument_id = $2, price = $3, quantity = $4, aggressor_side = $5, venue_trade_id = $6,
+                ts_event = $7, ts_init = $8, updated_at = CURRENT_TIMESTAMP
+        "#,
+        trader_id,
+    }
+}
+
+fn load_trades_query(trader_id: TraderId) -> CacheOwnedQuery {
+    CacheOwnedQuery {
+        statement: r#"SELECT * FROM "trade" WHERE trader_id = $1 AND instrument_id = $2 ORDER BY ts_event ASC"#,
+        trader_id,
+    }
+}
+
+fn add_quote_query(trader_id: TraderId) -> CacheOwnedQuery {
+    CacheOwnedQuery {
+        statement: r#"
+            INSERT INTO "quote" (
+                trader_id, instrument_id, bid_price, ask_price, bid_size, ask_size, ts_event, ts_init, created_at, updated_at
+            ) VALUES ($1,
+                $2, $3, $4, $5, $6, $7, $8, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+            )
+            ON CONFLICT (trader_id, id)
+            DO UPDATE
+            SET
+                instrument_id = $2, bid_price = $3, ask_price = $4, bid_size = $5, ask_size = $6,
+                ts_event = $7, ts_init = $8, updated_at = CURRENT_TIMESTAMP
+        "#,
+        trader_id,
+    }
+}
+
+fn load_quotes_query(trader_id: TraderId) -> CacheOwnedQuery {
+    CacheOwnedQuery {
+        statement: r#"SELECT * FROM "quote" WHERE trader_id = $1 AND instrument_id = $2 ORDER BY ts_event ASC"#,
+        trader_id,
+    }
+}
+
+fn add_bar_query(trader_id: TraderId) -> CacheOwnedQuery {
+    CacheOwnedQuery {
+        statement: r#"
+            INSERT INTO "bar" (
+                trader_id, instrument_id, step, bar_aggregation, price_type, aggregation_source, open, high, low, close, volume, ts_event, ts_init, created_at, updated_at
+            ) VALUES ($1,
+                $2, $3, $4::bar_aggregation, $5::price_type, $6::aggregation_source, $7, $8, $9, $10, $11, $12, $13, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+            )
+            ON CONFLICT (trader_id, id)
+            DO UPDATE
+            SET
+                instrument_id = $2, step = $3, bar_aggregation = $4::bar_aggregation, price_type = $5::price_type, aggregation_source = $6::aggregation_source,
+                open = $7, high = $8, low = $9, close = $10, volume = $11, ts_event = $12, ts_init = $13, updated_at = CURRENT_TIMESTAMP
+        "#,
+        trader_id,
+    }
+}
+
+fn load_bars_query(trader_id: TraderId) -> CacheOwnedQuery {
+    CacheOwnedQuery {
+        statement: r#"SELECT * FROM "bar" WHERE trader_id = $1 AND instrument_id = $2 ORDER BY ts_event ASC"#,
+        trader_id,
+    }
+}
+
+fn load_distinct_order_event_client_ids_query(trader_id: TraderId) -> CacheOwnedQuery {
+    CacheOwnedQuery {
+        statement: r#"
+            SELECT DISTINCT ON (client_order_id)
+                client_order_id AS "client_order_id",
+                client_id AS "client_id"
+            FROM "order_event"
+            WHERE trader_id = $1 AND client_id IS NOT NULL
+            ORDER BY client_order_id, created_at DESC
+        "#,
+        trader_id,
+    }
+}
+
+fn index_order_position_query(trader_id: TraderId) -> CacheOwnedQuery {
+    CacheOwnedQuery {
+        statement: r#"
+            INSERT INTO "order_position_index" (
+                trader_id, client_order_id, position_id, created_at, updated_at
+            ) VALUES ($1,
+                $2, $3, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+            )
+            ON CONFLICT (trader_id, client_order_id)
+            DO UPDATE
+            SET
+                position_id = $3, updated_at = CURRENT_TIMESTAMP
+        "#,
+        trader_id,
+    }
+}
+
+fn load_index_order_position_query(trader_id: TraderId) -> CacheOwnedQuery {
+    CacheOwnedQuery {
+        statement: r#"
+            SELECT
+                client_order_id AS "client_order_id",
+                position_id AS "position_id"
+            FROM "order_position_index" WHERE trader_id = $1
+"#,
+        trader_id,
+    }
+}
+
+fn add_signal_query(trader_id: TraderId) -> CacheOwnedQuery {
+    CacheOwnedQuery {
+        statement: r#"
+            INSERT INTO "signal" (
+                trader_id, name, value, ts_event, ts_init, created_at, updated_at
+            ) VALUES ($1,
+                $2, $3, $4, $5, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+            )
+            ON CONFLICT (trader_id, id)
+            DO UPDATE
+            SET
+                name = $2, value = $3, ts_event = $4, ts_init = $5,
+                updated_at = CURRENT_TIMESTAMP
+        "#,
+        trader_id,
+    }
+}
+
+fn load_signals_query(trader_id: TraderId) -> CacheOwnedQuery {
+    CacheOwnedQuery {
+        statement: r#"SELECT * FROM "signal" WHERE trader_id = $1 AND name = $2 ORDER BY ts_init ASC"#,
+        trader_id,
+    }
+}
+
+fn add_custom_data_query(trader_id: TraderId) -> CacheOwnedQuery {
+    CacheOwnedQuery {
+        statement: r#"
+            INSERT INTO "custom" (trader_id, data_type, metadata, identifier, value, ts_event, ts_init, created_at, updated_at)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+            ON CONFLICT (trader_id, id)
+            DO UPDATE SET
+                data_type = EXCLUDED.data_type,
+                metadata = EXCLUDED.metadata,
+                identifier = EXCLUDED.identifier,
+                value = EXCLUDED.value,
+                ts_event = EXCLUDED.ts_event,
+                ts_init = EXCLUDED.ts_init,
+                updated_at = CURRENT_TIMESTAMP
+        "#,
+        trader_id,
+    }
+}
+
+fn load_custom_data_query(trader_id: TraderId) -> CacheOwnedQuery {
+    CacheOwnedQuery {
+        statement: r#"SELECT value, ts_event, ts_init FROM "custom"
+                   WHERE trader_id = $1 AND (data_type = $2 OR data_type = $3)
+                     AND metadata = $4
+                     AND identifier = $5
+                   ORDER BY ts_init ASC"#,
+        trader_id,
+    }
+}
+
+fn load_custom_data_without_identifier_query(trader_id: TraderId) -> CacheOwnedQuery {
+    CacheOwnedQuery {
+        statement: r#"SELECT value, ts_event, ts_init FROM "custom"
+                   WHERE trader_id = $1 AND (data_type = $2 OR data_type = $3)
+                     AND metadata = $4
+                     AND identifier = ''
+                   ORDER BY ts_init ASC"#,
+        trader_id,
+    }
+}
+
 impl DatabaseQueries {
     /// Lists stored owner/key pairs without selecting document values.
     ///
@@ -351,19 +863,31 @@ impl DatabaseQueries {
     /// # Errors
     ///
     /// Returns an error if the INSERT operation fails.
-    pub async fn add_currency(pool: &PgPool, currency: Currency) -> anyhow::Result<()> {
-        sqlx::query(
-            "INSERT INTO currency (id, precision, iso4217, name, currency_type) VALUES ($1, $2, $3, $4, $5::currency_type) ON CONFLICT (id) DO NOTHING"
-        )
+    pub async fn add_currency(
+        pool: &PgPool,
+        trader_id: &TraderId,
+        currency: Currency,
+    ) -> anyhow::Result<()> {
+        let mut transaction = pool.begin().await?;
+        sqlx::query("INSERT INTO public.trader (id) VALUES ($1) ON CONFLICT (id) DO NOTHING")
+            .bind(trader_id.as_str())
+            .execute(&mut *transaction)
+            .await?;
+
+        let query = add_currency_query(*trader_id);
+        sqlx::query(query.statement)
+            .bind(query.trader_id.as_str())
             .bind(currency.code.as_str())
             .bind(i32::from(currency.precision))
             .bind(i32::from(currency.iso4217))
             .bind(currency.name.as_str())
             .bind(CurrencyTypeModel(currency.currency_type))
-            .execute(pool)
+            .execute(&mut *transaction)
             .await
             .map(|_| ())
-            .map_err(|e| anyhow::anyhow!("Failed to insert into currency table: {e}"))
+            .map_err(|e| anyhow::anyhow!("Failed to insert into currency table: {e}"))?;
+        transaction.commit().await?;
+        Ok(())
     }
 
     /// Loads all `Currency` entries via the provided `pool`.
@@ -371,8 +895,13 @@ impl DatabaseQueries {
     /// # Errors
     ///
     /// Returns an error if the SELECT operation fails.
-    pub async fn load_currencies(pool: &PgPool) -> anyhow::Result<Vec<Currency>> {
-        sqlx::query_as::<_, CurrencyModel>("SELECT * FROM currency ORDER BY id ASC")
+    pub async fn load_currencies(
+        pool: &PgPool,
+        trader_id: &TraderId,
+    ) -> anyhow::Result<Vec<Currency>> {
+        let query = load_currencies_query(*trader_id);
+        sqlx::query_as::<_, CurrencyModel>(query.statement)
+            .bind(query.trader_id.as_str())
             .fetch_all(pool)
             .await
             .map(|rows| rows.into_iter().map(|row| row.0).collect())
@@ -384,8 +913,14 @@ impl DatabaseQueries {
     /// # Errors
     ///
     /// Returns an error if the SELECT operation fails.
-    pub async fn load_currency(pool: &PgPool, code: &str) -> anyhow::Result<Option<Currency>> {
-        sqlx::query_as::<_, CurrencyModel>("SELECT * FROM currency WHERE id = $1")
+    pub async fn load_currency(
+        pool: &PgPool,
+        trader_id: &TraderId,
+        code: &str,
+    ) -> anyhow::Result<Option<Currency>> {
+        let query = load_currency_query(*trader_id);
+        sqlx::query_as::<_, CurrencyModel>(query.statement)
+            .bind(query.trader_id.as_str())
             .bind(code)
             .fetch_optional(pool)
             .await
@@ -400,24 +935,19 @@ impl DatabaseQueries {
     /// Returns an error if the INSERT or UPDATE operation fails.
     pub async fn add_instrument(
         pool: &PgPool,
+        trader_id: &TraderId,
         kind: &str,
         instrument: Box<dyn Instrument>,
     ) -> anyhow::Result<()> {
-        sqlx::query(r#"
-            INSERT INTO "instrument" (
-                id, kind, raw_symbol, base_currency, underlying, quote_currency, settlement_currency, isin, asset_class, exchange,
-                strategy_type, multiplier, option_kind, is_inverse, strike_price, activation_ns, expiration_ns, price_precision, size_precision,
-                price_increment, size_increment, maker_fee, taker_fee, margin_init, margin_maint, lot_size, max_quantity, min_quantity, max_notional,
-                min_notional, max_price, min_price, ts_init, ts_event, created_at, updated_at
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::asset_class, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
-            ON CONFLICT (id)
-            DO UPDATE
-            SET
-                kind = $2, raw_symbol = $3, base_currency= $4, underlying = $5, quote_currency = $6, settlement_currency = $7, isin = $8, asset_class = $9, exchange = $10,
-                 strategy_type = $11, multiplier = $12, option_kind = $13, is_inverse = $14, strike_price = $15, activation_ns = $16, expiration_ns = $17 , price_precision = $18, size_precision = $19,
-                 price_increment = $20, size_increment = $21, maker_fee = $22, taker_fee = $23, margin_init = $24, margin_maint = $25, lot_size = $26, max_quantity = $27,
-                 min_quantity = $28, max_notional = $29, min_notional = $30, max_price = $31, min_price = $32, ts_init = $33,  ts_event = $34, updated_at = CURRENT_TIMESTAMP
-            "#)
+        let mut transaction = pool.begin().await?;
+        sqlx::query("INSERT INTO public.trader (id) VALUES ($1) ON CONFLICT (id) DO NOTHING")
+            .bind(trader_id.as_str())
+            .execute(&mut *transaction)
+            .await?;
+
+        let query = add_instrument_query(*trader_id);
+        sqlx::query(query.statement)
+            .bind(query.trader_id.as_str())
             .bind(instrument.id().to_string())
             .bind(kind)
             .bind(instrument.raw_symbol().to_string())
@@ -452,10 +982,18 @@ impl DatabaseQueries {
             .bind(instrument.min_price().map(|x| x.to_string()))
             .bind(instrument.ts_init().to_string())
             .bind(instrument.ts_event().to_string())
-            .execute(pool)
+            .execute(&mut *transaction)
             .await
             .map(|_| ())
-            .map_err(|e| anyhow::anyhow!("Failed to insert item {} into instrument table: {:?}", instrument.id(), e))
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "Failed to insert item {} into instrument table: {:?}",
+                    instrument.id(),
+                    e
+                )
+            })?;
+        transaction.commit().await?;
+        Ok(())
     }
 
     /// Loads a single `InstrumentAny` entry by `instrument_id` via the provided `pool`.
@@ -465,9 +1003,12 @@ impl DatabaseQueries {
     /// Returns an error if the SELECT operation fails.
     pub async fn load_instrument(
         pool: &PgPool,
+        trader_id: &TraderId,
         instrument_id: &InstrumentId,
     ) -> anyhow::Result<Option<InstrumentAny>> {
-        sqlx::query_as::<_, InstrumentAnyModel>("SELECT * FROM instrument WHERE id = $1")
+        let query = load_instrument_query(*trader_id);
+        sqlx::query_as::<_, InstrumentAnyModel>(query.statement)
+            .bind(query.trader_id.as_str())
             .bind(instrument_id.to_string())
             .fetch_optional(pool)
             .await
@@ -482,8 +1023,13 @@ impl DatabaseQueries {
     /// # Errors
     ///
     /// Returns an error if the SELECT operation fails.
-    pub async fn load_instruments(pool: &PgPool) -> anyhow::Result<Vec<InstrumentAny>> {
-        sqlx::query_as::<_, InstrumentAnyModel>("SELECT * FROM instrument")
+    pub async fn load_instruments(
+        pool: &PgPool,
+        trader_id: &TraderId,
+    ) -> anyhow::Result<Vec<InstrumentAny>> {
+        let query = load_instruments_query(*trader_id);
+        sqlx::query_as::<_, InstrumentAnyModel>(query.statement)
+            .bind(query.trader_id.as_str())
             .fetch_all(pool)
             .await
             .map(|rows| rows.into_iter().map(|row| row.0).collect())
@@ -497,10 +1043,11 @@ impl DatabaseQueries {
     /// Returns an error if the SQL INSERT or UPDATE operation fails.
     pub async fn add_order(
         pool: &PgPool,
+        trader_id: &TraderId,
         event: OrderInitialized,
         client_id: Option<ClientId>,
     ) -> anyhow::Result<()> {
-        Self::add_order_event(pool, Box::new(event), client_id).await
+        Self::add_order_event(pool, trader_id, Box::new(event), client_id).await
     }
 
     /// Inserts an `OrderSnapshot` entry via the provided `pool`.
@@ -512,11 +1059,11 @@ impl DatabaseQueries {
     /// # Panics
     ///
     /// Panics if serialization of `snapshot.exec_algorithm_params` fails.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "order snapshot persistence maps the full database schema in one transaction"
-    )]
-    pub async fn add_order_snapshot(pool: &PgPool, snapshot: OrderSnapshot) -> anyhow::Result<()> {
+    pub async fn add_order_snapshot(
+        pool: &PgPool,
+        trader_id: &TraderId,
+        snapshot: OrderSnapshot,
+    ) -> anyhow::Result<()> {
         let mut transaction = pool.begin().await?;
 
         // Insert trader if it does not exist
@@ -526,76 +1073,15 @@ impl DatabaseQueries {
             INSERT INTO "trader" (id) VALUES ($1) ON CONFLICT (id) DO NOTHING
             "#,
         )
-        .bind(snapshot.trader_id.to_string())
+        .bind(trader_id.as_str())
         .execute(&mut *transaction)
         .await
         .map(|_| ())
         .map_err(|e| anyhow::anyhow!("Failed to insert into trader table: {e}"))?;
 
-        sqlx::query(
-            r#"
-            INSERT INTO "order" (
-                id, trader_id, strategy_id, instrument_id, client_order_id, venue_order_id, position_id,
-                account_id, last_trade_id, order_type, order_side, quantity, price, trigger_price,
-                trigger_type, limit_offset, trailing_offset, trailing_offset_type, time_in_force,
-                expire_time, filled_qty, liquidity_side, avg_px, slippage, commissions, status,
-                is_post_only, is_reduce_only, is_quote_quantity, display_qty, emulation_trigger,
-                trigger_instrument_id, contingency_type, order_list_id, linked_order_ids,
-                parent_order_id, exec_algorithm_id, exec_algorithm_params, exec_spawn_id, tags, init_id, ts_init, ts_last,
-                activation_price, created_at, updated_at
-            ) VALUES (
-                $1, $2, $3, $4, $1, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16,
-                $17::TRAILING_OFFSET_TYPE, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28,
-                $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43,
-                CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
-            )
-            ON CONFLICT (id)
-            DO UPDATE SET
-                trader_id = $2,
-                strategy_id = $3,
-                instrument_id = $4,
-                venue_order_id = $5,
-                position_id = $6,
-                account_id = $7,
-                last_trade_id = $8,
-                order_type = $9,
-                order_side = $10,
-                quantity = $11,
-                price = $12,
-                trigger_price = $13,
-                trigger_type = $14,
-                limit_offset = $15,
-                trailing_offset = $16,
-                trailing_offset_type = $17::TRAILING_OFFSET_TYPE,
-                time_in_force = $18,
-                expire_time = $19,
-                filled_qty = $20,
-                liquidity_side = $21,
-                avg_px = $22,
-                slippage = $23,
-                commissions = $24,
-                status = $25,
-                is_post_only = $26,
-                is_reduce_only = $27,
-                is_quote_quantity = $28,
-                display_qty = $29,
-                emulation_trigger = $30,
-                trigger_instrument_id = $31,
-                contingency_type = $32,
-                order_list_id = $33,
-                linked_order_ids = $34,
-                parent_order_id = $35,
-                exec_algorithm_id = $36,
-                exec_algorithm_params = $37,
-                exec_spawn_id = $38,
-                tags = $39,
-                init_id = $40,
-                ts_init = $41,
-                ts_last = $42,
-                activation_price = $43,
-                updated_at = CURRENT_TIMESTAMP
-        "#)
-            .bind(snapshot.client_order_id.to_string())  // Used for both id and client_order_id
+        let query = add_order_snapshot_query(*trader_id);
+        sqlx::query(query.statement)
+            .bind(snapshot.client_order_id.to_string()) // Used for both id and client_order_id
             .bind(snapshot.trader_id.to_string())
             .bind(snapshot.strategy_id.to_string())
             .bind(snapshot.instrument_id.to_string())
@@ -618,7 +1104,13 @@ impl DatabaseQueries {
             .bind(snapshot.liquidity_side.map(|x| x.to_string()))
             .bind(snapshot.avg_px)
             .bind(snapshot.slippage)
-            .bind(snapshot.commissions.iter().map(ToString::to_string).collect::<Vec<String>>())
+            .bind(
+                snapshot
+                    .commissions
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<String>>(),
+            )
             .bind(snapshot.status.to_string())
             .bind(snapshot.is_post_only)
             .bind(snapshot.is_reduce_only)
@@ -628,12 +1120,24 @@ impl DatabaseQueries {
             .bind(snapshot.trigger_instrument_id.map(|x| x.to_string()))
             .bind(snapshot.contingency_type.map(|x| x.to_string()))
             .bind(snapshot.order_list_id.map(|x| x.to_string()))
-            .bind(snapshot.linked_order_ids.map(|x| x.iter().map(ToString::to_string).collect::<Vec<String>>()))
+            .bind(
+                snapshot
+                    .linked_order_ids
+                    .map(|x| x.iter().map(ToString::to_string).collect::<Vec<String>>()),
+            )
             .bind(snapshot.parent_order_id.map(|x| x.to_string()))
             .bind(snapshot.exec_algorithm_id.map(|x| x.to_string()))
-            .bind(snapshot.exec_algorithm_params.map(|x| serde_json::to_value(x).unwrap()))
+            .bind(
+                snapshot
+                    .exec_algorithm_params
+                    .map(|x| serde_json::to_value(x).unwrap()),
+            )
             .bind(snapshot.exec_spawn_id.map(|x| x.to_string()))
-            .bind(snapshot.tags.map(|x| x.iter().map(ToString::to_string).collect::<Vec<String>>()))
+            .bind(
+                snapshot
+                    .tags
+                    .map(|x| x.iter().map(ToString::to_string).collect::<Vec<String>>()),
+            )
             .bind(snapshot.init_id.to_string())
             .bind(snapshot.ts_init.to_string())
             .bind(snapshot.ts_last.to_string())
@@ -656,16 +1160,17 @@ impl DatabaseQueries {
     /// Returns an error if the SQL SELECT or deserialization fails.
     pub async fn load_order_snapshot(
         pool: &PgPool,
+        trader_id: &TraderId,
         client_order_id: &ClientOrderId,
     ) -> anyhow::Result<Option<OrderSnapshot>> {
-        sqlx::query_as::<_, OrderSnapshotModel>(
-            r#"SELECT * FROM "order" WHERE client_order_id = $1"#,
-        )
-        .bind(client_order_id.to_string())
-        .fetch_optional(pool)
-        .await
-        .map(|model| model.map(|m| m.0))
-        .map_err(|e| anyhow::anyhow!("Failed to load order snapshot: {e}"))
+        let query = load_order_snapshot_query(*trader_id);
+        sqlx::query_as::<_, OrderSnapshotModel>(query.statement)
+            .bind(query.trader_id.as_str())
+            .bind(client_order_id.to_string())
+            .fetch_optional(pool)
+            .await
+            .map(|model| model.map(|m| m.0))
+            .map_err(|e| anyhow::anyhow!("Failed to load order snapshot: {e}"))
     }
 
     /// Inserts or updates a `PositionSnapshot` entry via the provided `pool`.
@@ -675,6 +1180,7 @@ impl DatabaseQueries {
     /// Returns an error if the SQL INSERT or UPDATE operation fails, or if beginning the transaction fails.
     pub async fn add_position_snapshot(
         pool: &PgPool,
+        trader_id: &TraderId,
         snapshot: PositionSnapshot,
     ) -> anyhow::Result<()> {
         let mut transaction = pool.begin().await?;
@@ -686,29 +1192,14 @@ impl DatabaseQueries {
             INSERT INTO "trader" (id) VALUES ($1) ON CONFLICT (id) DO NOTHING
         "#,
         )
-        .bind(snapshot.trader_id.to_string())
+        .bind(trader_id.as_str())
         .execute(&mut *transaction)
         .await
         .map(|_| ())
         .map_err(|e| anyhow::anyhow!("Failed to insert into trader table: {e}"))?;
 
-        sqlx::query(r#"
-            INSERT INTO "position" (
-                id, trader_id, strategy_id, instrument_id, account_id, opening_order_id, closing_order_id, entry, side, signed_qty, quantity, peak_qty,
-                quote_currency, base_currency, settlement_currency, avg_px_open, avg_px_close, realized_return, realized_pnl, unrealized_pnl, commissions,
-                duration_ns, ts_opened, ts_closed, ts_init, ts_last, replay_state, created_at, updated_at
-            ) VALUES (
-                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20,
-                $21, $22, $23, $24, $25, $26, $27, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
-            )
-            ON CONFLICT (id)
-            DO UPDATE
-            SET
-                trader_id = $2, strategy_id = $3, instrument_id = $4, account_id = $5, opening_order_id = $6, closing_order_id = $7, entry = $8, side = $9, signed_qty = $10, quantity = $11,
-                peak_qty = $12, quote_currency = $13, base_currency = $14, settlement_currency = $15, avg_px_open = $16, avg_px_close = $17, realized_return = $18, realized_pnl = $19, unrealized_pnl = $20,
-                commissions = $21, duration_ns = $22, ts_opened = $23, ts_closed = $24, ts_init = $25, ts_last = $26,
-                replay_state = $27, updated_at = CURRENT_TIMESTAMP
-        "#)
+        let query = add_position_snapshot_query(*trader_id);
+        sqlx::query(query.statement)
             .bind(snapshot.position_id.to_string())
             .bind(snapshot.trader_id.to_string())
             .bind(snapshot.strategy_id.to_string())
@@ -729,7 +1220,13 @@ impl DatabaseQueries {
             .bind(snapshot.realized_return)
             .bind(snapshot.realized_pnl.map(|x| x.to_string()))
             .bind(snapshot.unrealized_pnl.map(|x| x.to_string()))
-            .bind(snapshot.commissions.iter().map(ToString::to_string).collect::<Vec<String>>())
+            .bind(
+                snapshot
+                    .commissions
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<String>>(),
+            )
             .bind(snapshot.duration_ns.map(|x| x.to_string()))
             .bind(snapshot.ts_opened.to_string())
             .bind(snapshot.ts_closed.map(|x| x.to_string()))
@@ -753,9 +1250,12 @@ impl DatabaseQueries {
     /// Returns an error if the SQL SELECT or deserialization fails.
     pub async fn load_position_snapshot(
         pool: &PgPool,
+        trader_id: &TraderId,
         position_id: &PositionId,
     ) -> anyhow::Result<Option<PositionSnapshot>> {
-        sqlx::query_as::<_, PositionSnapshotModel>(r#"SELECT * FROM "position" WHERE id = $1"#)
+        let query = load_position_snapshot_query(*trader_id);
+        sqlx::query_as::<_, PositionSnapshotModel>(query.statement)
+            .bind(query.trader_id.as_str())
             .bind(position_id.to_string())
             .fetch_optional(pool)
             .await
@@ -770,11 +1270,12 @@ impl DatabaseQueries {
     /// Returns an error if the SQL SELECT operation fails.
     pub async fn check_if_order_initialized_exists(
         pool: &PgPool,
+        trader_id: &TraderId,
         client_order_id: ClientOrderId,
     ) -> anyhow::Result<bool> {
-        sqlx::query(r#"
-            SELECT EXISTS(SELECT 1 FROM "order_event" WHERE client_order_id = $1 AND kind = 'OrderInitialized')
-        "#)
+        let query = check_if_order_initialized_exists_query(*trader_id);
+        sqlx::query(query.statement)
+            .bind(query.trader_id.as_str())
             .bind(client_order_id.to_string())
             .fetch_one(pool)
             .await
@@ -789,18 +1290,17 @@ impl DatabaseQueries {
     /// Returns an error if the SQL SELECT operation fails.
     pub async fn check_if_account_event_exists(
         pool: &PgPool,
+        trader_id: &TraderId,
         account_id: AccountId,
     ) -> anyhow::Result<bool> {
-        sqlx::query(
-            r#"
-            SELECT EXISTS(SELECT 1 FROM "account_event" WHERE account_id = $1)
-        "#,
-        )
-        .bind(account_id.to_string())
-        .fetch_one(pool)
-        .await
-        .map(|row| row.get(0))
-        .map_err(|e| anyhow::anyhow!("Failed to check if account event exists: {e}"))
+        let query = check_if_account_event_exists_query(*trader_id);
+        sqlx::query(query.statement)
+            .bind(query.trader_id.as_str())
+            .bind(account_id.to_string())
+            .fetch_one(pool)
+            .await
+            .map(|row| row.get(0))
+            .map_err(|e| anyhow::anyhow!("Failed to check if account event exists: {e}"))
     }
 
     /// Inserts or updates an order event entry via the provided `pool`.
@@ -810,6 +1310,7 @@ impl DatabaseQueries {
     /// Returns an error if the SQL INSERT or UPDATE operation fails.
     pub async fn add_order_event(
         pool: &PgPool,
+        trader_id: &TraderId,
         order_event: Box<dyn OrderEvent>,
         client_id: Option<ClientId>,
     ) -> anyhow::Result<()> {
@@ -822,7 +1323,7 @@ impl DatabaseQueries {
             INSERT INTO "trader" (id) VALUES ($1) ON CONFLICT (id) DO NOTHING
         "#,
         )
-        .bind(order_event.trader_id().to_string())
+        .bind(trader_id.as_str())
         .execute(&mut *transaction)
         .await
         .map(|_| ())
@@ -831,40 +1332,18 @@ impl DatabaseQueries {
         // Insert client if it does not exist
         // TODO remove this when client initialization is implemented
         if let Some(client_id) = client_id {
-            sqlx::query(
-                r#"
-                INSERT INTO "client" (id) VALUES ($1) ON CONFLICT (id) DO NOTHING
-            "#,
-            )
-            .bind(client_id.to_string())
-            .execute(&mut *transaction)
-            .await
-            .map(|_| ())
-            .map_err(|e| anyhow::anyhow!("Failed to insert into client table: {e}"))?;
+            let query = add_order_event_client_query(*trader_id);
+            sqlx::query(query.statement)
+                .bind(query.trader_id.as_str())
+                .bind(client_id.to_string())
+                .execute(&mut *transaction)
+                .await
+                .map(|_| ())
+                .map_err(|e| anyhow::anyhow!("Failed to insert into client table: {e}"))?;
         }
 
-        sqlx::query(r#"
-            INSERT INTO "order_event" (
-                id, kind, client_order_id, order_type, order_side, trader_id, client_id, reason, strategy_id, instrument_id, trade_id, currency, quantity, time_in_force, liquidity_side,
-                post_only, reduce_only, quote_quantity, reconciliation, price, last_px, last_qty, trigger_price, trigger_type, limit_offset, trailing_offset,
-                trailing_offset_type, expire_time, display_qty, emulation_trigger, trigger_instrument_id, contingency_type,
-                order_list_id, linked_order_ids, parent_order_id,
-                exec_algorithm_id, exec_spawn_id, venue_order_id, account_id, position_id, commission, ts_event, ts_init, activation_price, created_at, updated_at
-            ) VALUES (
-                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20,
-                $21, $22, $23, $24, $25, $26::trailing_offset_type, $27, $28, $29, $30, $31, $32, $33, $34,
-                $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
-            )
-            ON CONFLICT (id)
-            DO UPDATE
-            SET
-                kind = $2, client_order_id = $3, order_type = $4, order_side=$5, trader_id = $6, client_id = $7, reason = $8, strategy_id = $9, instrument_id = $10, trade_id = $11, currency = $12,
-                quantity = $13, time_in_force = $14, liquidity_side = $15, post_only = $16, reduce_only = $17, quote_quantity = $18, reconciliation = $19, price = $20, last_px = $21,
-                last_qty = $22, trigger_price = $23, trigger_type = $24, limit_offset = $25, trailing_offset = $26, trailing_offset_type = $27, expire_time = $28, display_qty = $29,
-                emulation_trigger = $30, trigger_instrument_id = $31, contingency_type = $32, order_list_id = $33, linked_order_ids = $34, parent_order_id = $35, exec_algorithm_id = $36,
-                exec_spawn_id = $37, venue_order_id = $38, account_id = $39, position_id = $40, commission = $41, ts_event = $42, ts_init = $43, activation_price = $44, updated_at = CURRENT_TIMESTAMP
-
-        "#)
+        let query = add_order_event_query(*trader_id);
+        sqlx::query(query.statement)
             .bind(order_event.id().to_string())
             .bind(order_event.type_name())
             .bind(order_event.client_order_id().to_string())
@@ -891,14 +1370,22 @@ impl DatabaseQueries {
             .bind(order_event.trigger_type().map(|x| x.to_string()))
             .bind(order_event.limit_offset().map(|x| x.to_string()))
             .bind(order_event.trailing_offset().map(|x| x.to_string()))
-            .bind(order_event.trailing_offset_type().map(TrailingOffsetTypeModel))
+            .bind(
+                order_event
+                    .trailing_offset_type()
+                    .map(TrailingOffsetTypeModel),
+            )
             .bind(order_event.expire_time().map(|x| x.to_string()))
             .bind(order_event.display_qty().map(|x| x.to_string()))
             .bind(order_event.emulation_trigger().map(|x| x.to_string()))
             .bind(order_event.trigger_instrument_id().map(|x| x.to_string()))
             .bind(order_event.contingency_type().map(|x| x.to_string()))
             .bind(order_event.order_list_id().map(|x| x.to_string()))
-            .bind(order_event.linked_order_ids().map(|x| x.iter().map(ToString::to_string).collect::<Vec<String>>()))
+            .bind(
+                order_event
+                    .linked_order_ids()
+                    .map(|x| x.iter().map(ToString::to_string).collect::<Vec<String>>()),
+            )
             .bind(order_event.parent_order_id().map(|x| x.to_string()))
             .bind(order_event.exec_algorithm_id().map(|x| x.to_string()))
             .bind(order_event.exec_spawn_id().map(|x| x.to_string()))
@@ -926,14 +1413,17 @@ impl DatabaseQueries {
     /// Returns an error if the SQL SELECT or deserialization fails.
     pub async fn load_order_events(
         pool: &PgPool,
+        trader_id: &TraderId,
         client_order_id: &ClientOrderId,
     ) -> anyhow::Result<Vec<OrderEventAny>> {
-        sqlx::query_as::<_, OrderEventAnyModel>(r#"SELECT * FROM "order_event" event WHERE event.client_order_id = $1 ORDER BY created_at ASC"#)
-        .bind(client_order_id.to_string())
-        .fetch_all(pool)
-        .await
-        .map(|rows| rows.into_iter().map(|row| row.0).collect())
-        .map_err(|e| anyhow::anyhow!("Failed to load order events: {e}"))
+        let query = load_order_events_query(*trader_id);
+        sqlx::query_as::<_, OrderEventAnyModel>(query.statement)
+            .bind(query.trader_id.as_str())
+            .bind(client_order_id.to_string())
+            .fetch_all(pool)
+            .await
+            .map(|rows| rows.into_iter().map(|row| row.0).collect())
+            .map_err(|e| anyhow::anyhow!("Failed to load order events: {e}"))
     }
 
     /// Loads and assembles a complete `OrderAny` for a `client_order_id` via the provided `pool`.
@@ -944,9 +1434,10 @@ impl DatabaseQueries {
     ///
     pub async fn load_order(
         pool: &PgPool,
+        trader_id: &TraderId,
         client_order_id: &ClientOrderId,
     ) -> anyhow::Result<Option<OrderAny>> {
-        let order_events = Self::load_order_events(pool, client_order_id).await;
+        let order_events = Self::load_order_events(pool, trader_id, client_order_id).await;
 
         match order_events {
             Ok(order_events) => {
@@ -968,23 +1459,21 @@ impl DatabaseQueries {
     ///
     /// Returns an error if loading events or SQL operations fail.
     ///
-    pub async fn load_orders(pool: &PgPool) -> anyhow::Result<Vec<OrderAny>> {
+    pub async fn load_orders(pool: &PgPool, trader_id: &TraderId) -> anyhow::Result<Vec<OrderAny>> {
         let mut orders: Vec<OrderAny> = Vec::new();
-        let client_order_ids: Vec<ClientOrderId> = sqlx::query(
-            r#"
-            SELECT DISTINCT client_order_id FROM "order_event"
-        "#,
-        )
-        .fetch_all(pool)
-        .await
-        .map(|rows| {
-            rows.into_iter()
-                .map(|row| ClientOrderId::from(row.get::<&str, _>(0)))
-                .collect()
-        })
-        .map_err(|e| anyhow::anyhow!("Failed to load order ids: {e}"))?;
+        let query = load_orders_query(*trader_id);
+        let client_order_ids: Vec<ClientOrderId> = sqlx::query(query.statement)
+            .bind(query.trader_id.as_str())
+            .fetch_all(pool)
+            .await
+            .map(|rows| {
+                rows.into_iter()
+                    .map(|row| ClientOrderId::from(row.get::<&str, _>(0)))
+                    .collect()
+            })
+            .map_err(|e| anyhow::anyhow!("Failed to load order ids: {e}"))?;
         for id in client_order_ids {
-            let order = Self::load_order(pool, &id).await?;
+            let order = Self::load_order(pool, trader_id, &id).await?;
             if let Some(order) = order {
                 orders.push(order);
             }
@@ -999,6 +1488,7 @@ impl DatabaseQueries {
     /// Returns an error if the fill is invalid or if the SQL operations fail.
     pub async fn add_position(
         pool: &PgPool,
+        trader_id: &TraderId,
         position_id: PositionId,
         event: &OrderFilled,
     ) -> anyhow::Result<()> {
@@ -1014,14 +1504,16 @@ impl DatabaseQueries {
 
         let mut transaction = pool.begin().await?;
 
-        sqlx::query(r#"DELETE FROM "position_event" WHERE position_id = $1"#)
+        let query = add_position_query(*trader_id);
+        sqlx::query(query.statement)
+            .bind(query.trader_id.as_str())
             .bind(position_id.to_string())
             .execute(&mut *transaction)
             .await
             .map(|_| ())
             .map_err(|e| anyhow::anyhow!("Failed to delete position_event rows: {e}"))?;
 
-        Self::insert_position_event(&mut transaction, event).await?;
+        Self::insert_position_event(&mut transaction, trader_id, event).await?;
         transaction
             .commit()
             .await
@@ -1033,10 +1525,14 @@ impl DatabaseQueries {
     /// # Errors
     ///
     /// Returns an error if the fill is invalid or if the SQL operations fail.
-    pub async fn update_position(pool: &PgPool, event: &OrderFilled) -> anyhow::Result<()> {
+    pub async fn update_position(
+        pool: &PgPool,
+        trader_id: &TraderId,
+        event: &OrderFilled,
+    ) -> anyhow::Result<()> {
         let mut transaction = pool.begin().await?;
 
-        Self::insert_position_event(&mut transaction, event).await?;
+        Self::insert_position_event(&mut transaction, trader_id, event).await?;
         transaction
             .commit()
             .await
@@ -1048,10 +1544,14 @@ impl DatabaseQueries {
     /// # Errors
     ///
     /// Returns an error if the SQL INSERT operation fails.
-    pub async fn add_position_event(pool: &PgPool, event: &OrderFilled) -> anyhow::Result<()> {
+    pub async fn add_position_event(
+        pool: &PgPool,
+        trader_id: &TraderId,
+        event: &OrderFilled,
+    ) -> anyhow::Result<()> {
         let mut transaction = pool.begin().await?;
 
-        Self::insert_position_event(&mut transaction, event).await?;
+        Self::insert_position_event(&mut transaction, trader_id, event).await?;
         transaction
             .commit()
             .await
@@ -1065,21 +1565,17 @@ impl DatabaseQueries {
     /// Returns an error if the SQL SELECT or deserialization fails.
     pub async fn load_position_events(
         pool: &PgPool,
+        trader_id: &TraderId,
         position_id: &PositionId,
     ) -> anyhow::Result<Vec<OrderFilled>> {
-        sqlx::query_as::<_, OrderFilledModel>(
-            r#"
-            SELECT *
-            FROM "position_event"
-            WHERE position_id = $1
-            ORDER BY event_sequence ASC
-        "#,
-        )
-        .bind(position_id.to_string())
-        .fetch_all(pool)
-        .await
-        .map(|rows| rows.into_iter().map(|row| row.0).collect())
-        .map_err(|e| anyhow::anyhow!("Failed to load position events: {e}"))
+        let query = load_position_events_query(*trader_id);
+        sqlx::query_as::<_, OrderFilledModel>(query.statement)
+            .bind(query.trader_id.as_str())
+            .bind(position_id.to_string())
+            .fetch_all(pool)
+            .await
+            .map(|rows| rows.into_iter().map(|row| row.0).collect())
+            .map_err(|e| anyhow::anyhow!("Failed to load position events: {e}"))
     }
 
     /// Loads and replays a complete `Position` for a `position_id` via the provided `pool`.
@@ -1089,9 +1585,10 @@ impl DatabaseQueries {
     /// Returns an error if loading events, loading instruments, or replaying fills fails.
     pub async fn load_position(
         pool: &PgPool,
+        trader_id: &TraderId,
         position_id: &PositionId,
     ) -> anyhow::Result<Option<Position>> {
-        if let Some(snapshot) = Self::load_position_snapshot(pool, position_id).await?
+        if let Some(snapshot) = Self::load_position_snapshot(pool, trader_id, position_id).await?
             && let Some(replay_state) = snapshot.replay_state
         {
             return serde_json::from_value(replay_state)
@@ -1099,11 +1596,13 @@ impl DatabaseQueries {
                 .map_err(|e| anyhow::anyhow!("Failed to decode position replay state: {e}"));
         }
 
-        let fills = Self::load_position_events(pool, position_id).await?;
+        let fills = Self::load_position_events(pool, trader_id, position_id).await?;
         let Some((first_fill, remaining_fills)) = fills.split_first() else {
             return Ok(None);
         };
-        let Some(instrument) = Self::load_instrument(pool, &first_fill.instrument_id).await? else {
+        let Some(instrument) =
+            Self::load_instrument(pool, trader_id, &first_fill.instrument_id).await?
+        else {
             log::error!(
                 "Instrument not found for position {position_id}: {}",
                 first_fill.instrument_id
@@ -1130,27 +1629,26 @@ impl DatabaseQueries {
     /// # Errors
     ///
     /// Returns an error if loading position IDs or replaying any position fails.
-    pub async fn load_positions(pool: &PgPool) -> anyhow::Result<Vec<Position>> {
-        let position_ids: Vec<PositionId> = sqlx::query(
-            r#"
-            SELECT DISTINCT position_id
-            FROM "position_event"
-            ORDER BY position_id ASC
-        "#,
-        )
-        .fetch_all(pool)
-        .await
-        .map(|rows| {
-            rows.into_iter()
-                .map(|row| PositionId::from(row.get::<&str, _>(0)))
-                .collect()
-        })
-        .map_err(|e| anyhow::anyhow!("Failed to load position ids: {e}"))?;
+    pub async fn load_positions(
+        pool: &PgPool,
+        trader_id: &TraderId,
+    ) -> anyhow::Result<Vec<Position>> {
+        let query = load_positions_query(*trader_id);
+        let position_ids: Vec<PositionId> = sqlx::query(query.statement)
+            .bind(query.trader_id.as_str())
+            .fetch_all(pool)
+            .await
+            .map(|rows| {
+                rows.into_iter()
+                    .map(|row| PositionId::from(row.get::<&str, _>(0)))
+                    .collect()
+            })
+            .map_err(|e| anyhow::anyhow!("Failed to load position ids: {e}"))?;
 
         let mut positions = Vec::new();
 
         for id in position_ids {
-            match Self::load_position(pool, &id).await {
+            match Self::load_position(pool, trader_id, &id).await {
                 Ok(Some(position)) => positions.push(position),
                 Ok(None) => log::error!("Position not found: {id}"),
                 Err(e) => log::error!("Failed to load position {id}: {e}"),
@@ -1162,6 +1660,7 @@ impl DatabaseQueries {
 
     async fn insert_position_event(
         transaction: &mut Transaction<'_, Postgres>,
+        trader_id: &TraderId,
         event: &OrderFilled,
     ) -> anyhow::Result<()> {
         let position_id = Self::event_position_id(event)?;
@@ -1173,47 +1672,37 @@ impl DatabaseQueries {
             ON CONFLICT (id) DO NOTHING
         "#,
         )
-        .bind(event.trader_id.to_string())
+        .bind(trader_id.as_str())
         .execute(&mut **transaction)
         .await
         .map(|_| ())
         .map_err(|e| anyhow::anyhow!("Failed to insert into trader table: {e}"))?;
 
-        sqlx::query(
-            r#"
-            INSERT INTO "position_event" (
-                id, kind, trader_id, strategy_id, instrument_id, client_order_id, venue_order_id,
-                account_id, trade_id, currency, order_type, order_side, last_px, last_qty,
-                liquidity_side, position_id, commission, ts_event, ts_init, created_at, updated_at
-            ) VALUES (
-                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17,
-                $18, $19, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
-            )
-        "#,
-        )
-        .bind(event.event_id.to_string())
-        .bind("OrderFilled")
-        .bind(event.trader_id.to_string())
-        .bind(event.strategy_id.to_string())
-        .bind(event.instrument_id.to_string())
-        .bind(event.client_order_id.to_string())
-        .bind(event.venue_order_id.to_string())
-        .bind(event.account_id.to_string())
-        .bind(event.trade_id.to_string())
-        .bind(event.currency.code.as_str())
-        .bind(event.order_type.to_string())
-        .bind(event.order_side.to_string())
-        .bind(event.last_px.to_string())
-        .bind(event.last_qty.to_string())
-        .bind(event.liquidity_side.to_string())
-        .bind(position_id.to_string())
-        .bind(event.commission.map(|commission| commission.to_string()))
-        .bind(event.ts_event.to_string())
-        .bind(event.ts_init.to_string())
-        .execute(&mut **transaction)
-        .await
-        .map(|_| ())
-        .map_err(|e| anyhow::anyhow!("Failed to insert into position_event table: {e}"))
+        let query = insert_position_event_query(*trader_id);
+        sqlx::query(query.statement)
+            .bind(event.event_id.to_string())
+            .bind("OrderFilled")
+            .bind(event.trader_id.to_string())
+            .bind(event.strategy_id.to_string())
+            .bind(event.instrument_id.to_string())
+            .bind(event.client_order_id.to_string())
+            .bind(event.venue_order_id.to_string())
+            .bind(event.account_id.to_string())
+            .bind(event.trade_id.to_string())
+            .bind(event.currency.code.as_str())
+            .bind(event.order_type.to_string())
+            .bind(event.order_side.to_string())
+            .bind(event.last_px.to_string())
+            .bind(event.last_qty.to_string())
+            .bind(event.liquidity_side.to_string())
+            .bind(position_id.to_string())
+            .bind(event.commission.map(|commission| commission.to_string()))
+            .bind(event.ts_event.to_string())
+            .bind(event.ts_init.to_string())
+            .execute(&mut **transaction)
+            .await
+            .map(|_| ())
+            .map_err(|e| anyhow::anyhow!("Failed to insert into position_event table: {e}"))
     }
 
     fn event_position_id(event: &OrderFilled) -> anyhow::Result<PositionId> {
@@ -1232,12 +1721,14 @@ impl DatabaseQueries {
     /// Returns an error if the SQL INSERT or UPDATE operation fails.
     pub async fn add_account(
         pool: &PgPool,
+        trader_id: &TraderId,
         updated: bool,
         account_event: AccountState,
     ) -> anyhow::Result<()> {
         if updated {
             let exists =
-                Self::check_if_account_event_exists(pool, account_event.account_id).await?;
+                Self::check_if_account_event_exists(pool, trader_id, account_event.account_id)
+                    .await?;
 
             if !exists {
                 anyhow::bail!(
@@ -1248,34 +1739,27 @@ impl DatabaseQueries {
         }
 
         let mut transaction = pool.begin().await?;
+        sqlx::query("INSERT INTO public.trader (id) VALUES ($1) ON CONFLICT (id) DO NOTHING")
+            .bind(trader_id.as_str())
+            .execute(&mut *transaction)
+            .await?;
         let balances = serde_json::to_value::<Vec<AccountBalance>>(account_event.balances)
             .map_err(|e| anyhow::anyhow!("Failed to serialize account balances: {e}"))?;
         let margins = serde_json::to_value::<Vec<MarginBalance>>(account_event.margins)
             .map_err(|e| anyhow::anyhow!("Failed to serialize margin balances: {e}"))?;
 
-        sqlx::query(
-            r#"
-            INSERT INTO "account" (id) VALUES ($1) ON CONFLICT (id) DO NOTHING
-        "#,
-        )
-        .bind(account_event.account_id.to_string())
-        .execute(&mut *transaction)
-        .await
-        .map(|_| ())
-        .map_err(|e| anyhow::anyhow!("Failed to insert into account table: {e}"))?;
+        let query = add_account_metadata_query(*trader_id);
+        sqlx::query(query.statement)
+            .bind(query.trader_id.as_str())
+            .bind(account_event.account_id.to_string())
+            .execute(&mut *transaction)
+            .await
+            .map(|_| ())
+            .map_err(|e| anyhow::anyhow!("Failed to insert into account table: {e}"))?;
 
-        sqlx::query(r#"
-            INSERT INTO "account_event" (
-                id, kind, account_id, base_currency, balances, margins, is_reported, ts_event, ts_init, created_at, updated_at
-            ) VALUES (
-                $1, $2, $3, $4, $5, $6, $7, $8, $9, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
-            )
-            ON CONFLICT (id)
-            DO UPDATE
-            SET
-                kind = $2, account_id = $3, base_currency = $4, balances = $5, margins = $6, is_reported = $7,
-                ts_event = $8, ts_init = $9, updated_at = CURRENT_TIMESTAMP
-        "#)
+        let query = add_account_query(*trader_id);
+        sqlx::query(query.statement)
+            .bind(query.trader_id.as_str())
             .bind(account_event.event_id.to_string())
             .bind(account_event.account_type.to_string())
             .bind(account_event.account_id.to_string())
@@ -1302,16 +1786,17 @@ impl DatabaseQueries {
     /// Returns an error if the SQL SELECT or deserialization fails.
     pub async fn load_account_events(
         pool: &PgPool,
+        trader_id: &TraderId,
         account_id: &AccountId,
     ) -> anyhow::Result<Vec<AccountState>> {
-        sqlx::query_as::<_, AccountEventModel>(
-            r#"SELECT * FROM "account_event" WHERE account_id = $1 ORDER BY created_at ASC"#,
-        )
-        .bind(account_id.to_string())
-        .fetch_all(pool)
-        .await
-        .map(|rows| rows.into_iter().map(|row| row.0).collect())
-        .map_err(|e| anyhow::anyhow!("Failed to load account events: {e}"))
+        let query = load_account_events_query(*trader_id);
+        sqlx::query_as::<_, AccountEventModel>(query.statement)
+            .bind(query.trader_id.as_str())
+            .bind(account_id.to_string())
+            .fetch_all(pool)
+            .await
+            .map(|rows| rows.into_iter().map(|row| row.0).collect())
+            .map_err(|e| anyhow::anyhow!("Failed to load account events: {e}"))
     }
 
     /// Loads and assembles a complete `AccountAny` for `account_id` via the provided `pool`.
@@ -1322,9 +1807,10 @@ impl DatabaseQueries {
     ///
     pub async fn load_account(
         pool: &PgPool,
+        trader_id: &TraderId,
         account_id: &AccountId,
     ) -> anyhow::Result<Option<AccountAny>> {
-        let account_events = Self::load_account_events(pool, account_id).await;
+        let account_events = Self::load_account_events(pool, trader_id, account_id).await;
         match account_events {
             Ok(account_events) => {
                 if account_events.is_empty() {
@@ -1345,23 +1831,24 @@ impl DatabaseQueries {
     ///
     /// Returns an error if loading events or SQL operations fail.
     ///
-    pub async fn load_accounts(pool: &PgPool) -> anyhow::Result<Vec<AccountAny>> {
+    pub async fn load_accounts(
+        pool: &PgPool,
+        trader_id: &TraderId,
+    ) -> anyhow::Result<Vec<AccountAny>> {
         let mut accounts: Vec<AccountAny> = Vec::new();
-        let account_ids: Vec<AccountId> = sqlx::query(
-            r#"
-            SELECT DISTINCT account_id FROM "account_event"
-        "#,
-        )
-        .fetch_all(pool)
-        .await
-        .map(|rows| {
-            rows.into_iter()
-                .map(|row| AccountId::from(row.get::<&str, _>(0)))
-                .collect()
-        })
-        .map_err(|e| anyhow::anyhow!("Failed to load account ids: {e}"))?;
+        let query = load_accounts_query(*trader_id);
+        let account_ids: Vec<AccountId> = sqlx::query(query.statement)
+            .bind(query.trader_id.as_str())
+            .fetch_all(pool)
+            .await
+            .map(|rows| {
+                rows.into_iter()
+                    .map(|row| AccountId::from(row.get::<&str, _>(0)))
+                    .collect()
+            })
+            .map_err(|e| anyhow::anyhow!("Failed to load account ids: {e}"))?;
         for id in account_ids {
-            let account = Self::load_account(pool, &id).await?;
+            let account = Self::load_account(pool, trader_id, &id).await?;
             if let Some(account) = account {
                 accounts.push(account);
             }
@@ -1374,20 +1861,20 @@ impl DatabaseQueries {
     /// # Errors
     ///
     /// Returns an error if the SQL INSERT operation fails.
-    pub async fn add_trade(pool: &PgPool, trade: &TradeTick) -> anyhow::Result<()> {
-        sqlx::query(r#"
-            INSERT INTO "trade" (
-                instrument_id, price, quantity, aggressor_side, venue_trade_id,
-                ts_event, ts_init, created_at, updated_at
-            ) VALUES (
-                $1, $2, $3, $4::aggressor_side, $5, $6, $7, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
-            )
-            ON CONFLICT (id)
-            DO UPDATE
-            SET
-                instrument_id = $1, price = $2, quantity = $3, aggressor_side = $4, venue_trade_id = $5,
-                ts_event = $6, ts_init = $7, updated_at = CURRENT_TIMESTAMP
-        "#)
+    pub async fn add_trade(
+        pool: &PgPool,
+        trader_id: &TraderId,
+        trade: &TradeTick,
+    ) -> anyhow::Result<()> {
+        let mut transaction = pool.begin().await?;
+        sqlx::query("INSERT INTO public.trader (id) VALUES ($1) ON CONFLICT (id) DO NOTHING")
+            .bind(trader_id.as_str())
+            .execute(&mut *transaction)
+            .await?;
+
+        let query = add_trade_query(*trader_id);
+        sqlx::query(query.statement)
+            .bind(query.trader_id.as_str())
             .bind(trade.instrument_id.to_string())
             .bind(trade.price.to_string())
             .bind(trade.size.to_string())
@@ -1395,10 +1882,12 @@ impl DatabaseQueries {
             .bind(trade.trade_id.to_string())
             .bind(trade.ts_event.to_string())
             .bind(trade.ts_init.to_string())
-            .execute(pool)
+            .execute(&mut *transaction)
             .await
             .map(|_| ())
-            .map_err(|e| anyhow::anyhow!("Failed to insert into trade table: {e}"))
+            .map_err(|e| anyhow::anyhow!("Failed to insert into trade table: {e}"))?;
+        transaction.commit().await?;
+        Ok(())
     }
 
     /// Loads all `TradeTick` entries for `instrument_id` via the provided `pool`.
@@ -1408,16 +1897,17 @@ impl DatabaseQueries {
     /// Returns an error if the SQL SELECT or deserialization fails.
     pub async fn load_trades(
         pool: &PgPool,
+        trader_id: &TraderId,
         instrument_id: &InstrumentId,
     ) -> anyhow::Result<Vec<TradeTick>> {
-        sqlx::query_as::<_, TradeTickModel>(
-            r#"SELECT * FROM "trade" WHERE instrument_id = $1 ORDER BY ts_event ASC"#,
-        )
-        .bind(instrument_id.to_string())
-        .fetch_all(pool)
-        .await
-        .map(|rows| rows.into_iter().map(|row| row.0).collect())
-        .map_err(|e| anyhow::anyhow!("Failed to load trades: {e}"))
+        let query = load_trades_query(*trader_id);
+        sqlx::query_as::<_, TradeTickModel>(query.statement)
+            .bind(query.trader_id.as_str())
+            .bind(instrument_id.to_string())
+            .fetch_all(pool)
+            .await
+            .map(|rows| rows.into_iter().map(|row| row.0).collect())
+            .map_err(|e| anyhow::anyhow!("Failed to load trades: {e}"))
     }
 
     /// Inserts a `QuoteTick` entry via the provided `pool`.
@@ -1425,19 +1915,20 @@ impl DatabaseQueries {
     /// # Errors
     ///
     /// Returns an error if the SQL INSERT operation fails.
-    pub async fn add_quote(pool: &PgPool, quote: &QuoteTick) -> anyhow::Result<()> {
-        sqlx::query(r#"
-            INSERT INTO "quote" (
-                instrument_id, bid_price, ask_price, bid_size, ask_size, ts_event, ts_init, created_at, updated_at
-            ) VALUES (
-                $1, $2, $3, $4, $5, $6, $7, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
-            )
-            ON CONFLICT (id)
-            DO UPDATE
-            SET
-                instrument_id = $1, bid_price = $2, ask_price = $3, bid_size = $4, ask_size = $5,
-                ts_event = $6, ts_init = $7, updated_at = CURRENT_TIMESTAMP
-        "#)
+    pub async fn add_quote(
+        pool: &PgPool,
+        trader_id: &TraderId,
+        quote: &QuoteTick,
+    ) -> anyhow::Result<()> {
+        let mut transaction = pool.begin().await?;
+        sqlx::query("INSERT INTO public.trader (id) VALUES ($1) ON CONFLICT (id) DO NOTHING")
+            .bind(trader_id.as_str())
+            .execute(&mut *transaction)
+            .await?;
+
+        let query = add_quote_query(*trader_id);
+        sqlx::query(query.statement)
+            .bind(query.trader_id.as_str())
             .bind(quote.instrument_id.to_string())
             .bind(quote.bid_price.to_string())
             .bind(quote.ask_price.to_string())
@@ -1445,10 +1936,12 @@ impl DatabaseQueries {
             .bind(quote.ask_size.to_string())
             .bind(quote.ts_event.to_string())
             .bind(quote.ts_init.to_string())
-            .execute(pool)
+            .execute(&mut *transaction)
             .await
             .map(|_| ())
-            .map_err(|e| anyhow::anyhow!("Failed to insert into quote table: {e}"))
+            .map_err(|e| anyhow::anyhow!("Failed to insert into quote table: {e}"))?;
+        transaction.commit().await?;
+        Ok(())
     }
 
     /// Loads all `QuoteTick` entries for `instrument_id` via the provided `pool`.
@@ -1458,16 +1951,17 @@ impl DatabaseQueries {
     /// Returns an error if the SQL SELECT or deserialization fails.
     pub async fn load_quotes(
         pool: &PgPool,
+        trader_id: &TraderId,
         instrument_id: &InstrumentId,
     ) -> anyhow::Result<Vec<QuoteTick>> {
-        sqlx::query_as::<_, QuoteTickModel>(
-            r#"SELECT * FROM "quote" WHERE instrument_id = $1 ORDER BY ts_event ASC"#,
-        )
-        .bind(instrument_id.to_string())
-        .fetch_all(pool)
-        .await
-        .map(|rows| rows.into_iter().map(|row| row.0).collect())
-        .map_err(|e| anyhow::anyhow!("Failed to load quotes: {e}"))
+        let query = load_quotes_query(*trader_id);
+        sqlx::query_as::<_, QuoteTickModel>(query.statement)
+            .bind(query.trader_id.as_str())
+            .bind(instrument_id.to_string())
+            .fetch_all(pool)
+            .await
+            .map(|rows| rows.into_iter().map(|row| row.0).collect())
+            .map_err(|e| anyhow::anyhow!("Failed to load quotes: {e}"))
     }
 
     /// Inserts a `Bar` entry via the provided `pool`.
@@ -1475,7 +1969,7 @@ impl DatabaseQueries {
     /// # Errors
     ///
     /// Returns an error if the SQL INSERT operation fails.
-    pub async fn add_bar(pool: &PgPool, bar: &Bar) -> anyhow::Result<()> {
+    pub async fn add_bar(pool: &PgPool, trader_id: &TraderId, bar: &Bar) -> anyhow::Result<()> {
         if bar.bar_type.is_composite() {
             anyhow::bail!(
                 "Cannot persist bar with composite bar type {}: the bar table stores only \
@@ -1487,18 +1981,15 @@ impl DatabaseQueries {
         let bar_step = i32::try_from(bar.bar_type.spec().step.get())
             .map_err(|e| anyhow::anyhow!("invalid bar step: {e}"))?;
 
-        sqlx::query(r#"
-            INSERT INTO "bar" (
-                instrument_id, step, bar_aggregation, price_type, aggregation_source, open, high, low, close, volume, ts_event, ts_init, created_at, updated_at
-            ) VALUES (
-                $1, $2, $3::bar_aggregation, $4::price_type, $5::aggregation_source, $6, $7, $8, $9, $10, $11, $12, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
-            )
-            ON CONFLICT (id)
-            DO UPDATE
-            SET
-                instrument_id = $1, step = $2, bar_aggregation = $3::bar_aggregation, price_type = $4::price_type, aggregation_source = $5::aggregation_source,
-                open = $6, high = $7, low = $8, close = $9, volume = $10, ts_event = $11, ts_init = $12, updated_at = CURRENT_TIMESTAMP
-        "#)
+        let mut transaction = pool.begin().await?;
+        sqlx::query("INSERT INTO public.trader (id) VALUES ($1) ON CONFLICT (id) DO NOTHING")
+            .bind(trader_id.as_str())
+            .execute(&mut *transaction)
+            .await?;
+
+        let query = add_bar_query(*trader_id);
+        sqlx::query(query.statement)
+            .bind(query.trader_id.as_str())
             .bind(bar.bar_type.instrument_id().to_string())
             .bind(bar_step)
             .bind(BarAggregationModel(bar.bar_type.spec().aggregation))
@@ -1511,10 +2002,12 @@ impl DatabaseQueries {
             .bind(bar.volume.to_string())
             .bind(bar.ts_event.to_string())
             .bind(bar.ts_init.to_string())
-            .execute(pool)
+            .execute(&mut *transaction)
             .await
             .map(|_| ())
-            .map_err(|e| anyhow::anyhow!("Failed to insert into bar table: {e}"))
+            .map_err(|e| anyhow::anyhow!("Failed to insert into bar table: {e}"))?;
+        transaction.commit().await?;
+        Ok(())
     }
 
     /// Loads all `Bar` entries for `instrument_id` via the provided `pool`.
@@ -1524,16 +2017,17 @@ impl DatabaseQueries {
     /// Returns an error if the SQL SELECT or deserialization fails.
     pub async fn load_bars(
         pool: &PgPool,
+        trader_id: &TraderId,
         instrument_id: &InstrumentId,
     ) -> anyhow::Result<Vec<Bar>> {
-        sqlx::query_as::<_, BarModel>(
-            r#"SELECT * FROM "bar" WHERE instrument_id = $1 ORDER BY ts_event ASC"#,
-        )
-        .bind(instrument_id.to_string())
-        .fetch_all(pool)
-        .await
-        .map(|rows| rows.into_iter().map(|row| row.0).collect())
-        .map_err(|e| anyhow::anyhow!("Failed to load bars: {e}"))
+        let query = load_bars_query(*trader_id);
+        sqlx::query_as::<_, BarModel>(query.statement)
+            .bind(query.trader_id.as_str())
+            .bind(instrument_id.to_string())
+            .fetch_all(pool)
+            .await
+            .map(|rows| rows.into_iter().map(|row| row.0).collect())
+            .map_err(|e| anyhow::anyhow!("Failed to load bars: {e}"))
     }
 
     /// Loads all distinct client order IDs from order events via the provided `pool`.
@@ -1543,21 +2037,15 @@ impl DatabaseQueries {
     /// Returns an error if the SQL SELECT or iteration fails.
     pub async fn load_distinct_order_event_client_ids(
         pool: &PgPool,
+        trader_id: &TraderId,
     ) -> anyhow::Result<AHashMap<ClientOrderId, ClientId>> {
         let mut map: AHashMap<ClientOrderId, ClientId> = AHashMap::new();
-        let result = sqlx::query_as::<_, OrderEventOrderClientIdCombination>(
-            r#"
-            SELECT DISTINCT ON (client_order_id)
-                client_order_id AS "client_order_id",
-                client_id AS "client_id"
-            FROM "order_event"
-            WHERE client_id IS NOT NULL
-            ORDER BY client_order_id, created_at DESC
-        "#,
-        )
-        .fetch_all(pool)
-        .await
-        .map_err(|e| anyhow::anyhow!("Failed to load account ids: {e}"))?;
+        let query = load_distinct_order_event_client_ids_query(*trader_id);
+        let result = sqlx::query_as::<_, OrderEventOrderClientIdCombination>(query.statement)
+            .bind(query.trader_id.as_str())
+            .fetch_all(pool)
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to load account ids: {e}"))?;
 
         for id in result {
             map.insert(id.client_order_id, id.client_id);
@@ -1572,28 +2060,29 @@ impl DatabaseQueries {
     /// Returns an error if the SQL INSERT or UPDATE operation fails.
     pub async fn index_order_position(
         pool: &PgPool,
+        trader_id: &TraderId,
         client_order_id: ClientOrderId,
         position_id: PositionId,
     ) -> anyhow::Result<()> {
-        sqlx::query(
-            r#"
-            INSERT INTO "order_position_index" (
-                client_order_id, position_id, created_at, updated_at
-            ) VALUES (
-                $1, $2, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
-            )
-            ON CONFLICT (client_order_id)
-            DO UPDATE
-            SET
-                position_id = $2, updated_at = CURRENT_TIMESTAMP
-        "#,
-        )
-        .bind(client_order_id.to_string())
-        .bind(position_id.to_string())
-        .execute(pool)
-        .await
-        .map(|_| ())
-        .map_err(|e| anyhow::anyhow!("Failed to insert into order_position_index table: {e}"))
+        let mut transaction = pool.begin().await?;
+        sqlx::query("INSERT INTO public.trader (id) VALUES ($1) ON CONFLICT (id) DO NOTHING")
+            .bind(trader_id.as_str())
+            .execute(&mut *transaction)
+            .await?;
+
+        let query = index_order_position_query(*trader_id);
+        sqlx::query(query.statement)
+            .bind(query.trader_id.as_str())
+            .bind(client_order_id.to_string())
+            .bind(position_id.to_string())
+            .execute(&mut *transaction)
+            .await
+            .map(|_| ())
+            .map_err(|e| {
+                anyhow::anyhow!("Failed to insert into order_position_index table: {e}")
+            })?;
+        transaction.commit().await?;
+        Ok(())
     }
 
     /// Loads the order ID to position ID index via the provided `pool`.
@@ -1603,19 +2092,15 @@ impl DatabaseQueries {
     /// Returns an error if the SQL SELECT or iteration fails.
     pub async fn load_index_order_position(
         pool: &PgPool,
+        trader_id: &TraderId,
     ) -> anyhow::Result<AHashMap<ClientOrderId, PositionId>> {
         let mut map: AHashMap<ClientOrderId, PositionId> = AHashMap::new();
-        let result = sqlx::query_as::<_, OrderPositionIndexRow>(
-            r#"
-            SELECT
-                client_order_id AS "client_order_id",
-                position_id AS "position_id"
-            FROM "order_position_index"
-        "#,
-        )
-        .fetch_all(pool)
-        .await
-        .map_err(|e| anyhow::anyhow!("Failed to load order position index: {e}"))?;
+        let query = load_index_order_position_query(*trader_id);
+        let result = sqlx::query_as::<_, OrderPositionIndexRow>(query.statement)
+            .bind(query.trader_id.as_str())
+            .fetch_all(pool)
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to load order position index: {e}"))?;
 
         for row in result {
             map.insert(row.client_order_id, row.position_id);
@@ -1628,29 +2113,30 @@ impl DatabaseQueries {
     /// # Errors
     ///
     /// Returns an error if the SQL INSERT operation fails.
-    pub async fn add_signal(pool: &PgPool, signal: &Signal) -> anyhow::Result<()> {
-        sqlx::query(
-            r#"
-            INSERT INTO "signal" (
-                name, value, ts_event, ts_init, created_at, updated_at
-            ) VALUES (
-                $1, $2, $3, $4, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
-            )
-            ON CONFLICT (id)
-            DO UPDATE
-            SET
-                name = $1, value = $2, ts_event = $3, ts_init = $4,
-                updated_at = CURRENT_TIMESTAMP
-        "#,
-        )
-        .bind(signal.name.to_string())
-        .bind(signal.value.clone())
-        .bind(signal.ts_event.to_string())
-        .bind(signal.ts_init.to_string())
-        .execute(pool)
-        .await
-        .map(|_| ())
-        .map_err(|e| anyhow::anyhow!("Failed to insert into signal table: {e}"))
+    pub async fn add_signal(
+        pool: &PgPool,
+        trader_id: &TraderId,
+        signal: &Signal,
+    ) -> anyhow::Result<()> {
+        let mut transaction = pool.begin().await?;
+        sqlx::query("INSERT INTO public.trader (id) VALUES ($1) ON CONFLICT (id) DO NOTHING")
+            .bind(trader_id.as_str())
+            .execute(&mut *transaction)
+            .await?;
+
+        let query = add_signal_query(*trader_id);
+        sqlx::query(query.statement)
+            .bind(query.trader_id.as_str())
+            .bind(signal.name.to_string())
+            .bind(signal.value.clone())
+            .bind(signal.ts_event.to_string())
+            .bind(signal.ts_init.to_string())
+            .execute(&mut *transaction)
+            .await
+            .map(|_| ())
+            .map_err(|e| anyhow::anyhow!("Failed to insert into signal table: {e}"))?;
+        transaction.commit().await?;
+        Ok(())
     }
 
     /// Loads all `Signal` entries by `name` via the provided `pool`.
@@ -1658,15 +2144,19 @@ impl DatabaseQueries {
     /// # Errors
     ///
     /// Returns an error if the SQL SELECT or deserialization fails.
-    pub async fn load_signals(pool: &PgPool, name: &str) -> anyhow::Result<Vec<Signal>> {
-        sqlx::query_as::<_, SignalModel>(
-            r#"SELECT * FROM "signal" WHERE name = $1 ORDER BY ts_init ASC"#,
-        )
-        .bind(name)
-        .fetch_all(pool)
-        .await
-        .map(|rows| rows.into_iter().map(|row| row.0).collect())
-        .map_err(|e| anyhow::anyhow!("Failed to load signals: {e}"))
+    pub async fn load_signals(
+        pool: &PgPool,
+        trader_id: &TraderId,
+        name: &str,
+    ) -> anyhow::Result<Vec<Signal>> {
+        let query = load_signals_query(*trader_id);
+        sqlx::query_as::<_, SignalModel>(query.statement)
+            .bind(query.trader_id.as_str())
+            .bind(name)
+            .fetch_all(pool)
+            .await
+            .map(|rows| rows.into_iter().map(|row| row.0).collect())
+            .map_err(|e| anyhow::anyhow!("Failed to load signals: {e}"))
     }
 
     /// Inserts a `CustomData` entry via the provided `pool`.
@@ -1676,7 +2166,11 @@ impl DatabaseQueries {
     /// # Errors
     ///
     /// Returns an error if the SQL INSERT operation fails.
-    pub async fn add_custom_data(pool: &PgPool, data: &CustomData) -> anyhow::Result<()> {
+    pub async fn add_custom_data(
+        pool: &PgPool,
+        trader_id: &TraderId,
+        data: &CustomData,
+    ) -> anyhow::Result<()> {
         let json_bytes = serde_json::to_vec(data)
             .map_err(|e| anyhow::anyhow!("CustomData must be valid JSON: {e}"))?;
         let value_json: serde_json::Value = serde_json::from_slice(&json_bytes)
@@ -1697,37 +2191,33 @@ impl DatabaseQueries {
             .get("identifier")
             .and_then(|v| v.as_str())
             .unwrap_or("");
-        sqlx::query(
-            r#"
-            INSERT INTO "custom" (data_type, metadata, identifier, value, ts_event, ts_init, created_at, updated_at)
-            VALUES ($1, $2, $3, $4, $5, $6, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
-            ON CONFLICT (id)
-            DO UPDATE SET
-                data_type = EXCLUDED.data_type,
-                metadata = EXCLUDED.metadata,
-                identifier = EXCLUDED.identifier,
-                value = EXCLUDED.value,
-                ts_event = EXCLUDED.ts_event,
-                ts_init = EXCLUDED.ts_init,
-                updated_at = CURRENT_TIMESTAMP
-        "#,
-        )
-        .bind(data_type_name)
-        .bind(&metadata_json)
-        .bind(identifier)
-        .bind(&value_json)
-        .bind(
-            value_json
-                .get("ts_event")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or_else(|| data.ts_init().as_u64())
-                .to_string(),
-        )
-        .bind(data.ts_init().to_string())
-        .execute(pool)
-        .await
-        .map(|_| ())
-        .map_err(|e| anyhow::anyhow!("Failed to insert into custom table: {e}"))
+        let mut transaction = pool.begin().await?;
+        sqlx::query("INSERT INTO public.trader (id) VALUES ($1) ON CONFLICT (id) DO NOTHING")
+            .bind(trader_id.as_str())
+            .execute(&mut *transaction)
+            .await?;
+
+        let query = add_custom_data_query(*trader_id);
+        sqlx::query(query.statement)
+            .bind(query.trader_id.as_str())
+            .bind(data_type_name)
+            .bind(&metadata_json)
+            .bind(identifier)
+            .bind(&value_json)
+            .bind(
+                value_json
+                    .get("ts_event")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or_else(|| data.ts_init().as_u64())
+                    .to_string(),
+            )
+            .bind(data.ts_init().to_string())
+            .execute(&mut *transaction)
+            .await
+            .map(|_| ())
+            .map_err(|e| anyhow::anyhow!("Failed to insert into custom table: {e}"))?;
+        transaction.commit().await?;
+        Ok(())
     }
 
     /// Loads all `CustomData` entries of `data_type` via the provided `pool`.
@@ -1739,6 +2229,7 @@ impl DatabaseQueries {
     /// Returns an error if the SQL SELECT or deserialization fails.
     pub async fn load_custom_data(
         pool: &PgPool,
+        trader_id: &TraderId,
         data_type: &DataType,
     ) -> anyhow::Result<Vec<CustomData>> {
         let metadata_json = data_type.metadata().as_ref().map_or(
@@ -1749,36 +2240,25 @@ impl DatabaseQueries {
         let type_name = data_type.type_name();
         let short_type = type_name.rsplit([':', '.']).next().unwrap_or(type_name);
 
-        let rows = match data_type.identifier() {
-            Some(identifier) => {
-                sqlx::query(
-                    r#"SELECT value, ts_event, ts_init FROM "custom"
-                   WHERE (data_type = $1 OR data_type = $2)
-                     AND metadata = $3
-                     AND identifier = $4
-                   ORDER BY ts_init ASC"#,
-                )
+        let rows = if let Some(identifier) = data_type.identifier() {
+            let query = load_custom_data_query(*trader_id);
+            sqlx::query(query.statement)
+                .bind(query.trader_id.as_str())
                 .bind(type_name)
                 .bind(short_type)
                 .bind(&metadata_json)
                 .bind(identifier)
                 .fetch_all(pool)
                 .await
-            }
-            None => {
-                sqlx::query(
-                    r#"SELECT value, ts_event, ts_init FROM "custom"
-                   WHERE (data_type = $1 OR data_type = $2)
-                     AND metadata = $3
-                     AND identifier = ''
-                   ORDER BY ts_init ASC"#,
-                )
+        } else {
+            let query = load_custom_data_without_identifier_query(*trader_id);
+            sqlx::query(query.statement)
+                .bind(query.trader_id.as_str())
                 .bind(type_name)
                 .bind(short_type)
                 .bind(&metadata_json)
                 .fetch_all(pool)
                 .await
-            }
         }
         .map_err(|e| anyhow::anyhow!("Failed to load custom data: {e}"))?;
 
@@ -2131,6 +2611,229 @@ mod general_tests {
                 .unwrap_err()
                 .to_string(),
             "read refused"
+        );
+    }
+}
+
+#[cfg(test)]
+mod trader_tests {
+    use super::*;
+
+    type QueryBuilder = fn(TraderId) -> CacheOwnedQuery;
+    const READ_QUERIES: &[(&str, QueryBuilder)] = &[
+        ("currency", load_currencies_query),
+        ("currency", load_currency_query),
+        ("instrument", load_instrument_query),
+        ("instrument", load_instruments_query),
+        ("order", load_order_snapshot_query),
+        ("position", load_position_snapshot_query),
+        ("order_event", check_if_order_initialized_exists_query),
+        ("account_event", check_if_account_event_exists_query),
+        ("order_event", load_order_events_query),
+        ("order_event", load_orders_query),
+        ("position_event", load_position_events_query),
+        ("position_event", load_positions_query),
+        ("account_event", load_account_events_query),
+        ("account_event", load_accounts_query),
+        ("trade", load_trades_query),
+        ("quote", load_quotes_query),
+        ("bar", load_bars_query),
+        ("order_event", load_distinct_order_event_client_ids_query),
+        ("order_position_index", load_index_order_position_query),
+        ("signal", load_signals_query),
+        ("custom", load_custom_data_query),
+        ("custom", load_custom_data_without_identifier_query),
+    ];
+    const WRITE_QUERIES: &[(&str, QueryBuilder)] = &[
+        ("currency", add_currency_query),
+        ("instrument", add_instrument_query),
+        ("order", add_order_snapshot_query),
+        ("position", add_position_snapshot_query),
+        ("client", add_order_event_client_query),
+        ("order_event", add_order_event_query),
+        ("position_event", insert_position_event_query),
+        ("account", add_account_metadata_query),
+        ("account_event", add_account_query),
+        ("trade", add_trade_query),
+        ("quote", add_quote_query),
+        ("bar", add_bar_query),
+        ("order_position_index", index_order_position_query),
+        ("signal", add_signal_query),
+        ("custom", add_custom_data_query),
+    ];
+
+    #[derive(Default)]
+    struct OwnedConnectionDouble {
+        rows: AHashMap<(String, TraderId, String), Vec<u8>>,
+        commands: Vec<(String, TraderId)>,
+    }
+
+    impl OwnedConnectionDouble {
+        fn read(&mut self, table: &str, query: CacheOwnedQuery, key: &str) -> Vec<Vec<u8>> {
+            assert!(
+                query.statement.contains(&format!("FROM \"{table}\""))
+                    || query.statement.contains(&format!("FROM {table}"))
+            );
+            assert!(query.statement.contains("WHERE trader_id = $1"));
+            self.commands
+                .push((query.statement.to_string(), query.trader_id));
+            self.rows
+                .iter()
+                .filter(|((stored_table, owner, stored_key), _)| {
+                    stored_table == table && *owner == query.trader_id && stored_key == key
+                })
+                .map(|(_, value)| value.clone())
+                .collect()
+        }
+
+        fn write(&mut self, table: &str, query: CacheOwnedQuery, key: &str, value: &[u8]) {
+            assert!(
+                query
+                    .statement
+                    .contains(&format!("INSERT INTO \"{table}\""))
+                    || query.statement.contains(&format!("INSERT INTO {table}"))
+            );
+            assert!(query.statement.contains("trader_id"));
+            if query.statement.contains("ON CONFLICT") {
+                if table == "order_position_index" {
+                    assert!(
+                        query
+                            .statement
+                            .contains("ON CONFLICT (trader_id, client_order_id)")
+                    );
+                } else {
+                    assert!(query.statement.contains("ON CONFLICT (trader_id, id)"));
+                }
+            }
+            self.commands
+                .push((query.statement.to_string(), query.trader_id));
+            let address = (table.to_string(), query.trader_id, key.to_string());
+            if query.statement.contains("DO NOTHING") {
+                self.rows.entry(address).or_insert_with(|| value.to_vec());
+            } else {
+                self.rows.insert(address, value.to_vec());
+            }
+        }
+
+        fn replace_position_history(&mut self, query: CacheOwnedQuery, key: &str) -> u64 {
+            assert_eq!(
+                query.statement,
+                r#"DELETE FROM "position_event" WHERE trader_id = $1 AND position_id = $2"#
+            );
+            self.commands
+                .push((query.statement.to_string(), query.trader_id));
+            u64::from(
+                self.rows
+                    .remove(&(
+                        "position_event".to_string(),
+                        query.trader_id,
+                        key.to_string(),
+                    ))
+                    .is_some(),
+            )
+        }
+    }
+
+    #[test]
+    fn scoped_read_query_builders_bind_owner_for_every_existing_family() {
+        let first = TraderId::from("A-001");
+        let second = TraderId::from("B-001");
+        for (table, build) in READ_QUERIES {
+            let mut connection = OwnedConnectionDouble::default();
+            connection.rows.insert(
+                ((*table).to_string(), first, "same-id".to_string()),
+                b"first".to_vec(),
+            );
+            connection.rows.insert(
+                ((*table).to_string(), second, "same-id".to_string()),
+                b"second".to_vec(),
+            );
+            assert_eq!(
+                connection.read(table, build(first), "same-id"),
+                vec![b"first".to_vec()]
+            );
+            assert_eq!(
+                connection.read(table, build(second), "same-id"),
+                vec![b"second".to_vec()]
+            );
+            assert_eq!(connection.commands[0].1, first);
+            assert_eq!(connection.commands[1].1, second);
+            assert_eq!(connection.rows.len(), 2);
+        }
+    }
+
+    #[test]
+    fn scoped_write_query_builders_keep_equal_local_ids_independent() {
+        let first = TraderId::from("A-001");
+        let second = TraderId::from("B-001");
+        for (table, build) in WRITE_QUERIES {
+            let mut connection = OwnedConnectionDouble::default();
+            connection.write(table, build(second), "same-id", b"second");
+            connection.write(table, build(first), "same-id", b"first");
+            assert_eq!(
+                connection.rows[&((*table).to_string(), second, "same-id".to_string())],
+                b"second"
+            );
+            assert_eq!(
+                connection.rows[&((*table).to_string(), first, "same-id".to_string())],
+                b"first"
+            );
+            assert_eq!(connection.rows.len(), 2);
+            assert_eq!(connection.commands[0].1, second);
+            assert_eq!(connection.commands[1].1, first);
+        }
+    }
+
+    #[test]
+    fn scoped_position_replacement_and_replay_queries_keep_the_same_owner() {
+        let first = TraderId::from("A-001");
+        let second = TraderId::from("B-001");
+        let mut connection = OwnedConnectionDouble::default();
+        for table in ["position", "position_event", "instrument"] {
+            connection.rows.insert(
+                (table.to_string(), first, "same-id".to_string()),
+                b"first".to_vec(),
+            );
+            connection.rows.insert(
+                (table.to_string(), second, "same-id".to_string()),
+                b"second".to_vec(),
+            );
+        }
+        assert_eq!(
+            connection.read("position", load_position_snapshot_query(first), "same-id"),
+            vec![b"first".to_vec()]
+        );
+        assert_eq!(
+            connection.read(
+                "position_event",
+                load_position_events_query(first),
+                "same-id"
+            ),
+            vec![b"first".to_vec()]
+        );
+        assert_eq!(
+            connection.read("instrument", load_instrument_query(first), "same-id"),
+            vec![b"first".to_vec()]
+        );
+        assert_eq!(
+            connection.replace_position_history(add_position_query(first), "same-id"),
+            1
+        );
+        assert_eq!(
+            connection.read(
+                "position_event",
+                load_position_events_query(first),
+                "same-id"
+            ),
+            Vec::<Vec<u8>>::new()
+        );
+        assert_eq!(
+            connection.read(
+                "position_event",
+                load_position_events_query(second),
+                "same-id"
+            ),
+            vec![b"second".to_vec()]
         );
     }
 }

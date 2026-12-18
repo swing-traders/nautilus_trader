@@ -194,6 +194,164 @@ impl Debug for PostgresCacheConfig {
 
 #[cfg(test)]
 mod tests {
+
+    #[tokio::test]
+    async fn test_owned_commands_record_adapter_owner() {
+        use nautilus_model::{
+            accounts::CashAccount,
+            enums::{OrderSide, OrderType},
+            events::account::stubs::cash_account_state_million_usd,
+            instruments::stubs::currency_pair_ethusdt,
+            orders::{builder::OrderTestBuilder, stubs::TestOrderEventStubs},
+            types::{Price, Quantity},
+        };
+        let pool = PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/unused")
+            .unwrap();
+        pool.close().await;
+        let owner = TraderId::from("A-001");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let database = PostgresCacheDatabase {
+            trader_id: owner,
+            pool,
+            tx,
+            handle: None,
+            response_timeout: Duration::from_secs(1),
+        };
+        let instrument = InstrumentAny::CurrencyPair(currency_pair_ethusdt());
+        let order = OrderTestBuilder::new(OrderType::Market)
+            .trader_id(owner)
+            .instrument_id(instrument.id())
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("1.0"))
+            .build();
+        let fill = TestOrderEventStubs::filled(
+            &order,
+            &instrument,
+            None,
+            Some(PositionId::from("P-001")),
+            Some(Price::from("100.0")),
+            Some(Quantity::from("1.0")),
+            None,
+            None,
+            None,
+            Some(AccountId::from("SIM-001")),
+        );
+        let position = Position::new(&instrument, fill.into());
+        let account = AccountAny::Cash(CashAccount::new(
+            cash_account_state_million_usd("1000000 USD", "0 USD", "1000000 USD"),
+            false,
+            false,
+        ));
+        database.add_currency(&Currency::USD()).unwrap();
+        database.add_instrument(&instrument).unwrap();
+        database.add_account(&account).unwrap();
+        database.update_account(&account).unwrap();
+        database.add_order(&order, None).unwrap();
+        database
+            .update_order(&OrderEventAny::Initialized(order_initialized_event(&order)))
+            .unwrap();
+        database
+            .add_order_snapshot(&OrderSnapshot::from(order.clone()))
+            .unwrap();
+        database.add_position(&position).unwrap();
+        database.update_position(&position).unwrap();
+        database
+            .add_position_snapshot(&PositionSnapshot::from(&position, None))
+            .unwrap();
+        database
+            .index_order_position(order.client_order_id(), position.id)
+            .unwrap();
+        let mut count = 0;
+        while let Ok(command) = rx.try_recv() {
+            let recorded_owner = match command {
+                DatabaseQuery::AddCurrency(owner, _)
+                | DatabaseQuery::AddInstrument(owner, _)
+                | DatabaseQuery::AddAccount(owner, _, _)
+                | DatabaseQuery::AddOrder(owner, _, _)
+                | DatabaseQuery::UpdateOrder(owner, _)
+                | DatabaseQuery::AddOrderSnapshot(owner, _)
+                | DatabaseQuery::AddPosition(owner, _, _)
+                | DatabaseQuery::UpdatePosition(owner, _)
+                | DatabaseQuery::AddPositionSnapshot(owner, _)
+                | DatabaseQuery::IndexOrderPosition(owner, _, _) => owner,
+                other => panic!("unexpected command: {other:?}"),
+            };
+            assert_eq!(recorded_owner, owner);
+            count += 1;
+        }
+        assert_eq!(count, 11);
+    }
+
+    #[tokio::test]
+    async fn test_mismatched_payloads_are_refused_before_queueing() {
+        use nautilus_model::{
+            enums::{OrderSide, OrderType},
+            instruments::stubs::currency_pair_ethusdt,
+            orders::{builder::OrderTestBuilder, stubs::TestOrderEventStubs},
+            types::{Price, Quantity},
+        };
+        let pool = PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/unused")
+            .unwrap();
+        pool.close().await;
+        let owner = TraderId::from("A-001");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let database = PostgresCacheDatabase {
+            trader_id: owner,
+            pool,
+            tx,
+            handle: None,
+            response_timeout: Duration::from_secs(1),
+        };
+        let instrument = InstrumentAny::CurrencyPair(currency_pair_ethusdt());
+        let foreign_order = OrderTestBuilder::new(OrderType::Market)
+            .trader_id(TraderId::from("B-001"))
+            .instrument_id(instrument.id())
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("1.0"))
+            .build();
+        let foreign_fill = TestOrderEventStubs::filled(
+            &foreign_order,
+            &instrument,
+            None,
+            Some(PositionId::from("P-002")),
+            Some(Price::from("100.0")),
+            Some(Quantity::from("1.0")),
+            None,
+            None,
+            None,
+            Some(AccountId::from("SIM-001")),
+        );
+        let foreign_position = Position::new(&instrument, foreign_fill.into());
+        assert!(database.add_order(&foreign_order, None).is_err());
+        assert!(
+            database
+                .update_order(&OrderEventAny::Initialized(order_initialized_event(
+                    &foreign_order
+                )))
+                .is_err()
+        );
+        assert!(
+            database
+                .add_order_snapshot(&OrderSnapshot::from(foreign_order.clone()))
+                .is_err()
+        );
+        assert!(database.add_position(&foreign_position).is_err());
+        assert!(database.update_position(&foreign_position).is_err());
+        assert!(
+            database
+                .add_position_snapshot(&PositionSnapshot::from(&foreign_position, None))
+                .is_err()
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+        assert_eq!(foreign_order.trader_id(), TraderId::from("B-001"));
+        assert_eq!(foreign_position.trader_id, TraderId::from("B-001"));
+    }
+
     use rstest::rstest;
     use serde_json::json;
 
@@ -487,21 +645,21 @@ pub enum DatabaseQuery {
         key: String,
         reply: std::sync::mpsc::SyncSender<anyhow::Result<u64>>,
     },
-    AddCurrency(Currency),
-    AddInstrument(InstrumentAny),
-    AddOrder(OrderInitialized, Option<ClientId>),
-    AddOrderSnapshot(OrderSnapshot),
-    AddPosition(PositionId, OrderFilled),
-    AddPositionSnapshot(PositionSnapshot),
-    AddAccount(AccountState, bool),
-    AddSignal(Signal),
-    AddCustom(CustomData),
-    AddQuote(QuoteTick),
-    AddTrade(TradeTick),
-    AddBar(Bar),
-    UpdateOrder(OrderEventAny),
-    UpdatePosition(OrderFilled),
-    IndexOrderPosition(ClientOrderId, PositionId),
+    AddCurrency(TraderId, Currency),
+    AddInstrument(TraderId, InstrumentAny),
+    AddOrder(TraderId, OrderInitialized, Option<ClientId>),
+    AddOrderSnapshot(TraderId, OrderSnapshot),
+    AddPosition(TraderId, PositionId, OrderFilled),
+    AddPositionSnapshot(TraderId, PositionSnapshot),
+    AddAccount(TraderId, AccountState, bool),
+    AddSignal(TraderId, Signal),
+    AddCustom(TraderId, CustomData),
+    AddQuote(TraderId, QuoteTick),
+    AddTrade(TraderId, TradeTick),
+    AddBar(TraderId, Bar),
+    UpdateOrder(TraderId, OrderEventAny),
+    UpdatePosition(TraderId, OrderFilled),
+    IndexOrderPosition(TraderId, ClientOrderId, PositionId),
 }
 
 impl PostgresCacheDatabase {
@@ -603,26 +761,13 @@ impl PostgresCacheDatabase {
 // implicit cast so writes truncate, and the row readers use `.ok().flatten()` so reads degrade
 // to `None`. A column absent altogether is left to the query that first touches it.
 pub(crate) async fn check_schema_migrated(pool: &PgPool) -> Result<(), sqlx::Error> {
-    let owned: bool = sqlx::query_scalar(
-        "SELECT EXISTS (
-            SELECT 1 FROM information_schema.columns
-            WHERE table_schema='public' AND table_name='general'
-              AND column_name='trader_id' AND data_type='text' AND is_nullable='NO'
-         ) AND (
-            SELECT array_agg(a.attname::text ORDER BY array_position(c.conkey,a.attnum))
-            FROM pg_constraint c
-            JOIN pg_attribute a ON a.attrelid=c.conrelid AND a.attnum=ANY(c.conkey)
-            WHERE c.conrelid=to_regclass('public.general') AND c.contype='p'
-         ) IS NOT DISTINCT FROM ARRAY['trader_id','id']::text[]",
-    )
-    .fetch_one(pool)
-    .await?;
-
-    if !owned {
-        return Err(sqlx::Error::Configuration(
-            "Postgres general ownership schema is required: run `nautilus database migrate-general --owners PATH`".into(),
-        ));
-    }
+    crate::sql::pg::check_cache_ownership_schema(pool)
+        .await
+        .map_err(|error| {
+            sqlx::Error::Configuration(
+                format!("{error:#}: run `nautilus database migrate-cache --owners PATH`").into(),
+            )
+        })?;
     let stale: Vec<String> = sqlx::query_scalar(
         "SELECT table_name || '.' || column_name || ' (' || data_type || ')'
         FROM information_schema.columns
@@ -855,10 +1000,11 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
 
     async fn load_currencies(&self) -> anyhow::Result<AHashMap<Ustr, Currency>> {
         let pool = self.pool.clone();
+        let trader_id = self.trader_id;
         let (tx, rx) = std::sync::mpsc::channel();
 
         tokio::spawn(async move {
-            let result = DatabaseQueries::load_currencies(&pool).await;
+            let result = DatabaseQueries::load_currencies(&pool, &trader_id).await;
             match result {
                 Ok(currencies) => {
                     let mapping = currencies
@@ -883,10 +1029,11 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
 
     async fn load_instruments(&self) -> anyhow::Result<AHashMap<InstrumentId, InstrumentAny>> {
         let pool = self.pool.clone();
+        let trader_id = self.trader_id;
         let (tx, rx) = std::sync::mpsc::channel();
 
         tokio::spawn(async move {
-            let result = DatabaseQueries::load_instruments(&pool).await;
+            let result = DatabaseQueries::load_instruments(&pool, &trader_id).await;
             match result {
                 Ok(instruments) => {
                     let mapping = instruments
@@ -915,10 +1062,11 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
 
     async fn load_accounts(&self) -> anyhow::Result<AHashMap<AccountId, AccountAny>> {
         let pool = self.pool.clone();
+        let trader_id = self.trader_id;
         let (tx, rx) = std::sync::mpsc::channel();
 
         tokio::spawn(async move {
-            let result = DatabaseQueries::load_accounts(&pool).await;
+            let result = DatabaseQueries::load_accounts(&pool, &trader_id).await;
             match result {
                 Ok(accounts) => {
                     let mapping = accounts
@@ -943,10 +1091,11 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
 
     async fn load_orders(&self) -> anyhow::Result<AHashMap<ClientOrderId, OrderAny>> {
         let pool = self.pool.clone();
+        let trader_id = self.trader_id;
         let (tx, rx) = std::sync::mpsc::channel();
 
         tokio::spawn(async move {
-            let result = DatabaseQueries::load_orders(&pool).await;
+            let result = DatabaseQueries::load_orders(&pool, &trader_id).await;
             match result {
                 Ok(orders) => {
                     let mapping = orders
@@ -971,10 +1120,11 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
 
     async fn load_positions(&self) -> anyhow::Result<AHashMap<PositionId, Position>> {
         let pool = self.pool.clone();
+        let trader_id = self.trader_id;
         let (tx, rx) = std::sync::mpsc::channel();
 
         tokio::spawn(async move {
-            let result = DatabaseQueries::load_positions(&pool)
+            let result = DatabaseQueries::load_positions(&pool, &trader_id)
                 .await
                 .map(|positions| {
                     positions
@@ -992,10 +1142,11 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
 
     fn load_index_order_position(&self) -> anyhow::Result<AHashMap<ClientOrderId, PositionId>> {
         let pool = self.pool.clone();
+        let trader_id = self.trader_id;
         let (tx, rx) = std::sync::mpsc::channel();
 
         tokio::spawn(async move {
-            let result = DatabaseQueries::load_index_order_position(&pool).await;
+            let result = DatabaseQueries::load_index_order_position(&pool, &trader_id).await;
             match result {
                 Ok(index) => {
                     if let Err(e) = tx.send(index) {
@@ -1015,10 +1166,12 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
 
     fn load_index_order_client(&self) -> anyhow::Result<AHashMap<ClientOrderId, ClientId>> {
         let pool = self.pool.clone();
+        let trader_id = self.trader_id;
         let (tx, rx) = std::sync::mpsc::channel();
 
         tokio::spawn(async move {
-            let result = DatabaseQueries::load_distinct_order_event_client_ids(&pool).await;
+            let result =
+                DatabaseQueries::load_distinct_order_event_client_ids(&pool, &trader_id).await;
             match result {
                 Ok(currency) => {
                     if let Err(e) = tx.send(currency) {
@@ -1038,11 +1191,12 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
 
     async fn load_currency(&self, code: &Ustr) -> anyhow::Result<Option<Currency>> {
         let pool = self.pool.clone();
+        let trader_id = self.trader_id;
         let code = code.to_owned(); // Clone the code
         let (tx, rx) = std::sync::mpsc::channel();
 
         tokio::spawn(async move {
-            let result = DatabaseQueries::load_currency(&pool, &code).await;
+            let result = DatabaseQueries::load_currency(&pool, &trader_id, &code).await;
             match result {
                 Ok(currency) => {
                     if let Err(e) = tx.send(currency) {
@@ -1065,11 +1219,12 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
         instrument_id: &InstrumentId,
     ) -> anyhow::Result<Option<InstrumentAny>> {
         let pool = self.pool.clone();
+        let trader_id = self.trader_id;
         let instrument_id = instrument_id.to_owned(); // Clone the instrument_id
         let (tx, rx) = std::sync::mpsc::channel();
 
         tokio::spawn(async move {
-            let result = DatabaseQueries::load_instrument(&pool, &instrument_id).await;
+            let result = DatabaseQueries::load_instrument(&pool, &trader_id, &instrument_id).await;
             match result {
                 Ok(instrument) => {
                     if let Err(e) = tx.send(instrument) {
@@ -1098,11 +1253,12 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
 
     async fn load_account(&self, account_id: &AccountId) -> anyhow::Result<Option<AccountAny>> {
         let pool = self.pool.clone();
+        let trader_id = self.trader_id;
         let account_id = account_id.to_owned();
         let (tx, rx) = std::sync::mpsc::channel();
 
         tokio::spawn(async move {
-            let result = DatabaseQueries::load_account(&pool, &account_id).await;
+            let result = DatabaseQueries::load_account(&pool, &trader_id, &account_id).await;
             match result {
                 Ok(account) => {
                     if let Err(e) = tx.send(account) {
@@ -1125,11 +1281,12 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
         client_order_id: &ClientOrderId,
     ) -> anyhow::Result<Option<OrderAny>> {
         let pool = self.pool.clone();
+        let trader_id = self.trader_id;
         let client_order_id = client_order_id.to_owned();
         let (tx, rx) = std::sync::mpsc::channel();
 
         tokio::spawn(async move {
-            let result = DatabaseQueries::load_order(&pool, &client_order_id).await;
+            let result = DatabaseQueries::load_order(&pool, &trader_id, &client_order_id).await;
             match result {
                 Ok(order) => {
                     if let Err(e) = tx.send(order) {
@@ -1147,11 +1304,12 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
 
     async fn load_position(&self, position_id: &PositionId) -> anyhow::Result<Option<Position>> {
         let pool = self.pool.clone();
+        let trader_id = self.trader_id;
         let position_id = position_id.to_owned();
         let (tx, rx) = std::sync::mpsc::channel();
 
         tokio::spawn(async move {
-            let result = DatabaseQueries::load_position(&pool, &position_id).await;
+            let result = DatabaseQueries::load_position(&pool, &trader_id, &position_id).await;
             if let Err(e) = tx.send(result) {
                 log::error!("Failed to send position {position_id}: {e:?}");
             }
@@ -1199,14 +1357,14 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
     }
 
     fn add_currency(&self, currency: &Currency) -> anyhow::Result<()> {
-        let query = DatabaseQuery::AddCurrency(*currency);
+        let query = DatabaseQuery::AddCurrency(self.trader_id, *currency);
         self.tx.send(query).map_err(|e| {
             anyhow::anyhow!("Failed to query add_currency to database message handler: {e}")
         })
     }
 
     fn add_instrument(&self, instrument: &InstrumentAny) -> anyhow::Result<()> {
-        let query = DatabaseQuery::AddInstrument(instrument.clone());
+        let query = DatabaseQuery::AddInstrument(self.trader_id, instrument.clone());
         self.tx.send(query).map_err(|e| {
             anyhow::anyhow!("Failed to send query add_instrument to database message handler: {e}")
         })
@@ -1217,21 +1375,32 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
     }
 
     fn add_account(&self, account: &AccountAny) -> anyhow::Result<()> {
-        let query = DatabaseQuery::AddAccount(account_last_event(account)?, false);
+        let query = DatabaseQuery::AddAccount(self.trader_id, account_last_event(account)?, false);
         self.tx.send(query).map_err(|e| {
             anyhow::anyhow!("Failed to send query add_account to database message handler: {e}")
         })
     }
 
     fn add_order(&self, order: &OrderAny, client_id: Option<ClientId>) -> anyhow::Result<()> {
-        let query = DatabaseQuery::AddOrder(order_initialized_event(order), client_id);
+        anyhow::ensure!(
+            order.trader_id() == self.trader_id,
+            "PostgreSQL mutation trader does not match adapter owner {}",
+            self.trader_id
+        );
+        let query =
+            DatabaseQuery::AddOrder(self.trader_id, order_initialized_event(order), client_id);
         self.tx.send(query).map_err(|e| {
             anyhow::anyhow!("Failed to send query add_order to database message handler: {e}")
         })
     }
 
     fn add_order_snapshot(&self, snapshot: &OrderSnapshot) -> anyhow::Result<()> {
-        let query = DatabaseQuery::AddOrderSnapshot(snapshot.to_owned());
+        anyhow::ensure!(
+            snapshot.trader_id == self.trader_id,
+            "PostgreSQL mutation trader does not match adapter owner {}",
+            self.trader_id
+        );
+        let query = DatabaseQuery::AddOrderSnapshot(self.trader_id, snapshot.to_owned());
         self.tx.send(query).map_err(|e| {
             anyhow::anyhow!(
                 "Failed to send query add_order_snapshot to database message handler: {e}"
@@ -1241,14 +1410,24 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
 
     fn add_position(&self, position: &Position) -> anyhow::Result<()> {
         let event = position_last_event(position)?;
-        let query = DatabaseQuery::AddPosition(position.id, event);
+        anyhow::ensure!(
+            event.trader_id == self.trader_id,
+            "PostgreSQL mutation trader does not match adapter owner {}",
+            self.trader_id
+        );
+        let query = DatabaseQuery::AddPosition(self.trader_id, position.id, event);
         self.tx.send(query).map_err(|e| {
             anyhow::anyhow!("Failed to send query add_position to database message handler: {e}")
         })
     }
 
     fn add_position_snapshot(&self, snapshot: &PositionSnapshot) -> anyhow::Result<()> {
-        let query = DatabaseQuery::AddPositionSnapshot(snapshot.to_owned());
+        anyhow::ensure!(
+            snapshot.trader_id == self.trader_id,
+            "PostgreSQL mutation trader does not match adapter owner {}",
+            self.trader_id
+        );
+        let query = DatabaseQuery::AddPositionSnapshot(self.trader_id, snapshot.to_owned());
         self.tx.send(query).map_err(|e| {
             anyhow::anyhow!(
                 "Failed to send query add_position_snapshot to database message handler: {e}"
@@ -1261,7 +1440,7 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
     }
 
     fn add_quote(&self, quote: &QuoteTick) -> anyhow::Result<()> {
-        let query = DatabaseQuery::AddQuote(quote.to_owned());
+        let query = DatabaseQuery::AddQuote(self.trader_id, quote.to_owned());
         self.tx.send(query).map_err(|e| {
             anyhow::anyhow!("Failed to send query add_quote to database message handler: {e}")
         })
@@ -1269,11 +1448,12 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
 
     fn load_quotes(&self, instrument_id: &InstrumentId) -> anyhow::Result<Vec<QuoteTick>> {
         let pool = self.pool.clone();
+        let trader_id = self.trader_id;
         let instrument_id = instrument_id.to_owned();
         let (tx, rx) = std::sync::mpsc::channel();
 
         tokio::spawn(async move {
-            let result = DatabaseQueries::load_quotes(&pool, &instrument_id).await;
+            let result = DatabaseQueries::load_quotes(&pool, &trader_id, &instrument_id).await;
             match result {
                 Ok(quotes) => {
                     if let Err(e) = tx.send(quotes) {
@@ -1294,7 +1474,7 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
     }
 
     fn add_trade(&self, trade: &TradeTick) -> anyhow::Result<()> {
-        let query = DatabaseQuery::AddTrade(trade.to_owned());
+        let query = DatabaseQuery::AddTrade(self.trader_id, trade.to_owned());
         self.tx.send(query).map_err(|e| {
             anyhow::anyhow!("Failed to send query add_trade to database message handler: {e}")
         })
@@ -1302,11 +1482,12 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
 
     fn load_trades(&self, instrument_id: &InstrumentId) -> anyhow::Result<Vec<TradeTick>> {
         let pool = self.pool.clone();
+        let trader_id = self.trader_id;
         let instrument_id = instrument_id.to_owned();
         let (tx, rx) = std::sync::mpsc::channel();
 
         tokio::spawn(async move {
-            let result = DatabaseQueries::load_trades(&pool, &instrument_id).await;
+            let result = DatabaseQueries::load_trades(&pool, &trader_id, &instrument_id).await;
             match result {
                 Ok(trades) => {
                     if let Err(e) = tx.send(trades) {
@@ -1338,7 +1519,7 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
     }
 
     fn add_bar(&self, bar: &Bar) -> anyhow::Result<()> {
-        let query = DatabaseQuery::AddBar(bar.to_owned());
+        let query = DatabaseQuery::AddBar(self.trader_id, bar.to_owned());
         self.tx.send(query).map_err(|e| {
             anyhow::anyhow!("Failed to send query add_bar to database message handler: {e}")
         })
@@ -1346,11 +1527,12 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
 
     fn load_bars(&self, instrument_id: &InstrumentId) -> anyhow::Result<Vec<Bar>> {
         let pool = self.pool.clone();
+        let trader_id = self.trader_id;
         let instrument_id = instrument_id.to_owned();
         let (tx, rx) = std::sync::mpsc::channel();
 
         tokio::spawn(async move {
-            let result = DatabaseQueries::load_bars(&pool, &instrument_id).await;
+            let result = DatabaseQueries::load_bars(&pool, &trader_id, &instrument_id).await;
             match result {
                 Ok(bars) => {
                     if let Err(e) = tx.send(bars) {
@@ -1371,7 +1553,7 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
     }
 
     fn add_signal(&self, signal: &Signal) -> anyhow::Result<()> {
-        let query = DatabaseQuery::AddSignal(signal.to_owned());
+        let query = DatabaseQuery::AddSignal(self.trader_id, signal.to_owned());
         self.tx.send(query).map_err(|e| {
             anyhow::anyhow!("Failed to send query add_signal to database message handler: {e}")
         })
@@ -1379,11 +1561,12 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
 
     fn load_signals(&self, name: &str) -> anyhow::Result<Vec<Signal>> {
         let pool = self.pool.clone();
+        let trader_id = self.trader_id;
         let name = name.to_owned();
         let (tx, rx) = std::sync::mpsc::channel();
 
         tokio::spawn(async move {
-            let result = DatabaseQueries::load_signals(&pool, &name).await;
+            let result = DatabaseQueries::load_signals(&pool, &trader_id, &name).await;
             match result {
                 Ok(signals) => {
                     if let Err(e) = tx.send(signals) {
@@ -1402,7 +1585,7 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
     }
 
     fn add_custom_data(&self, data: &CustomData) -> anyhow::Result<()> {
-        let query = DatabaseQuery::AddCustom(data.to_owned());
+        let query = DatabaseQuery::AddCustom(self.trader_id, data.to_owned());
         self.tx.send(query).map_err(|e| {
             anyhow::anyhow!("Failed to send query add_signal to database message handler: {e}")
         })
@@ -1410,11 +1593,12 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
 
     fn load_custom_data(&self, data_type: &DataType) -> anyhow::Result<Vec<CustomData>> {
         let pool = self.pool.clone();
+        let trader_id = self.trader_id;
         let data_type = data_type.to_owned();
         let (tx, rx) = std::sync::mpsc::channel();
 
         tokio::spawn(async move {
-            let result = DatabaseQueries::load_custom_data(&pool, &data_type).await;
+            let result = DatabaseQueries::load_custom_data(&pool, &trader_id, &data_type).await;
             match result {
                 Ok(signals) => {
                     if let Err(e) = tx.send(signals) {
@@ -1437,11 +1621,13 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
         client_order_id: &ClientOrderId,
     ) -> anyhow::Result<Option<OrderSnapshot>> {
         let pool = self.pool.clone();
+        let trader_id = self.trader_id;
         let client_order_id = client_order_id.to_owned();
         let (tx, rx) = std::sync::mpsc::channel();
 
         tokio::spawn(async move {
-            let result = DatabaseQueries::load_order_snapshot(&pool, &client_order_id).await;
+            let result =
+                DatabaseQueries::load_order_snapshot(&pool, &trader_id, &client_order_id).await;
             match result {
                 Ok(snapshot) => {
                     if let Err(e) = tx.send(snapshot) {
@@ -1466,11 +1652,13 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
         position_id: &PositionId,
     ) -> anyhow::Result<Option<PositionSnapshot>> {
         let pool = self.pool.clone();
+        let trader_id = self.trader_id;
         let position_id = position_id.to_owned();
         let (tx, rx) = std::sync::mpsc::channel();
 
         tokio::spawn(async move {
-            let result = DatabaseQueries::load_position_snapshot(&pool, &position_id).await;
+            let result =
+                DatabaseQueries::load_position_snapshot(&pool, &trader_id, &position_id).await;
             match result {
                 Ok(snapshot) => {
                     if let Err(e) = tx.send(snapshot) {
@@ -1503,7 +1691,7 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
         client_order_id: ClientOrderId,
         position_id: PositionId,
     ) -> anyhow::Result<()> {
-        let query = DatabaseQuery::IndexOrderPosition(client_order_id, position_id);
+        let query = DatabaseQuery::IndexOrderPosition(self.trader_id, client_order_id, position_id);
         self.tx.send(query).map_err(|e| {
             anyhow::anyhow!(
                 "Failed to send query index_order_position to database message handler: {e}"
@@ -1528,14 +1716,19 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
     }
 
     fn update_account(&self, account: &AccountAny) -> anyhow::Result<()> {
-        let query = DatabaseQuery::AddAccount(account_last_event(account)?, true);
+        let query = DatabaseQuery::AddAccount(self.trader_id, account_last_event(account)?, true);
         self.tx.send(query).map_err(|e| {
             anyhow::anyhow!("Failed to send query add_account to database message handler: {e}")
         })
     }
 
     fn update_order(&self, event: &OrderEventAny) -> anyhow::Result<()> {
-        let query = DatabaseQuery::UpdateOrder(event.clone());
+        anyhow::ensure!(
+            event.trader_id() == self.trader_id,
+            "PostgreSQL mutation trader does not match adapter owner {}",
+            self.trader_id
+        );
+        let query = DatabaseQuery::UpdateOrder(self.trader_id, event.clone());
         self.tx.send(query).map_err(|e| {
             anyhow::anyhow!("Failed to send query update_order to database message handler: {e}")
         })
@@ -1543,9 +1736,21 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
 
     fn update_position(&self, position: &Position) -> anyhow::Result<()> {
         let query = if position.fill_voids.is_empty() {
-            DatabaseQuery::UpdatePosition(position_last_event(position)?)
+            let event = position_last_event(position)?;
+            anyhow::ensure!(
+                event.trader_id == self.trader_id,
+                "PostgreSQL mutation trader does not match adapter owner {}",
+                self.trader_id
+            );
+            DatabaseQuery::UpdatePosition(self.trader_id, event)
         } else {
-            DatabaseQuery::AddPositionSnapshot(PositionSnapshot::from_replay_state(position, None))
+            let snapshot = PositionSnapshot::from_replay_state(position, None);
+            anyhow::ensure!(
+                snapshot.trader_id == self.trader_id,
+                "PostgreSQL mutation trader does not match adapter owner {}",
+                self.trader_id
+            );
+            DatabaseQuery::AddPositionSnapshot(self.trader_id, snapshot)
         };
         self.tx.send(query).map_err(|e| {
             anyhow::anyhow!("Failed to send query update_position to database message handler: {e}")
@@ -1614,119 +1819,207 @@ async fn drain_buffer(
             DatabaseQuery::Add(trader_id, key, value) => {
                 DatabaseQueries::add(pool, &trader_id, key, value).await
             }
-            DatabaseQuery::AddCurrency(currency) => {
-                DatabaseQueries::add_currency(pool, currency).await
+            DatabaseQuery::AddCurrency(trader_id, currency) => {
+                DatabaseQueries::add_currency(pool, &trader_id, currency).await
             }
-            DatabaseQuery::AddInstrument(instrument_any) => match instrument_any {
+            DatabaseQuery::AddInstrument(trader_id, instrument_any) => match instrument_any {
                 InstrumentAny::Betting(instrument) => {
-                    DatabaseQueries::add_instrument(pool, "BETTING", Box::new(instrument)).await
+                    DatabaseQueries::add_instrument(
+                        pool,
+                        &trader_id,
+                        "BETTING",
+                        Box::new(instrument),
+                    )
+                    .await
                 }
                 InstrumentAny::BinaryOption(instrument) => {
-                    DatabaseQueries::add_instrument(pool, "BINARY_OPTION", Box::new(instrument))
-                        .await
+                    DatabaseQueries::add_instrument(
+                        pool,
+                        &trader_id,
+                        "BINARY_OPTION",
+                        Box::new(instrument),
+                    )
+                    .await
                 }
                 InstrumentAny::CryptoFuture(instrument) => {
-                    DatabaseQueries::add_instrument(pool, "CRYPTO_FUTURE", Box::new(instrument))
-                        .await
+                    DatabaseQueries::add_instrument(
+                        pool,
+                        &trader_id,
+                        "CRYPTO_FUTURE",
+                        Box::new(instrument),
+                    )
+                    .await
                 }
                 InstrumentAny::CryptoFuturesSpread(instrument) => {
                     DatabaseQueries::add_instrument(
                         pool,
+                        &trader_id,
                         "CRYPTO_FUTURES_SPREAD",
                         Box::new(instrument),
                     )
                     .await
                 }
                 InstrumentAny::CryptoOption(instrument) => {
-                    DatabaseQueries::add_instrument(pool, "CRYPTO_OPTION", Box::new(instrument))
-                        .await
+                    DatabaseQueries::add_instrument(
+                        pool,
+                        &trader_id,
+                        "CRYPTO_OPTION",
+                        Box::new(instrument),
+                    )
+                    .await
                 }
                 InstrumentAny::CryptoOptionSpread(instrument) => {
                     DatabaseQueries::add_instrument(
                         pool,
+                        &trader_id,
                         "CRYPTO_OPTION_SPREAD",
                         Box::new(instrument),
                     )
                     .await
                 }
                 InstrumentAny::CryptoPerpetual(instrument) => {
-                    DatabaseQueries::add_instrument(pool, "CRYPTO_PERPETUAL", Box::new(instrument))
-                        .await
+                    DatabaseQueries::add_instrument(
+                        pool,
+                        &trader_id,
+                        "CRYPTO_PERPETUAL",
+                        Box::new(instrument),
+                    )
+                    .await
                 }
                 InstrumentAny::CurrencyPair(instrument) => {
-                    DatabaseQueries::add_instrument(pool, "CURRENCY_PAIR", Box::new(instrument))
-                        .await
+                    DatabaseQueries::add_instrument(
+                        pool,
+                        &trader_id,
+                        "CURRENCY_PAIR",
+                        Box::new(instrument),
+                    )
+                    .await
                 }
                 InstrumentAny::Equity(equity) => {
-                    DatabaseQueries::add_instrument(pool, "EQUITY", Box::new(equity)).await
+                    DatabaseQueries::add_instrument(pool, &trader_id, "EQUITY", Box::new(equity))
+                        .await
                 }
                 InstrumentAny::FuturesContract(instrument) => {
-                    DatabaseQueries::add_instrument(pool, "FUTURES_CONTRACT", Box::new(instrument))
-                        .await
+                    DatabaseQueries::add_instrument(
+                        pool,
+                        &trader_id,
+                        "FUTURES_CONTRACT",
+                        Box::new(instrument),
+                    )
+                    .await
                 }
                 InstrumentAny::FuturesSpread(instrument) => {
-                    DatabaseQueries::add_instrument(pool, "FUTURES_SPREAD", Box::new(instrument))
-                        .await
+                    DatabaseQueries::add_instrument(
+                        pool,
+                        &trader_id,
+                        "FUTURES_SPREAD",
+                        Box::new(instrument),
+                    )
+                    .await
                 }
                 InstrumentAny::OptionContract(instrument) => {
-                    DatabaseQueries::add_instrument(pool, "OPTION_CONTRACT", Box::new(instrument))
-                        .await
+                    DatabaseQueries::add_instrument(
+                        pool,
+                        &trader_id,
+                        "OPTION_CONTRACT",
+                        Box::new(instrument),
+                    )
+                    .await
                 }
                 InstrumentAny::Commodity(instrument) => {
-                    DatabaseQueries::add_instrument(pool, "COMMODITY", Box::new(instrument)).await
+                    DatabaseQueries::add_instrument(
+                        pool,
+                        &trader_id,
+                        "COMMODITY",
+                        Box::new(instrument),
+                    )
+                    .await
                 }
                 InstrumentAny::IndexInstrument(instrument) => {
-                    DatabaseQueries::add_instrument(pool, "INDEX_INSTRUMENT", Box::new(instrument))
-                        .await
+                    DatabaseQueries::add_instrument(
+                        pool,
+                        &trader_id,
+                        "INDEX_INSTRUMENT",
+                        Box::new(instrument),
+                    )
+                    .await
                 }
                 InstrumentAny::Cfd(instrument) => {
-                    DatabaseQueries::add_instrument(pool, "CFD", Box::new(instrument)).await
+                    DatabaseQueries::add_instrument(pool, &trader_id, "CFD", Box::new(instrument))
+                        .await
                 }
                 InstrumentAny::OptionSpread(instrument) => {
-                    DatabaseQueries::add_instrument(pool, "OPTION_SPREAD", Box::new(instrument))
-                        .await
+                    DatabaseQueries::add_instrument(
+                        pool,
+                        &trader_id,
+                        "OPTION_SPREAD",
+                        Box::new(instrument),
+                    )
+                    .await
                 }
                 InstrumentAny::PerpetualContract(instrument) => {
                     DatabaseQueries::add_instrument(
                         pool,
+                        &trader_id,
                         "PERPETUAL_CONTRACT",
                         Box::new(instrument),
                     )
                     .await
                 }
                 InstrumentAny::TokenizedAsset(instrument) => {
-                    DatabaseQueries::add_instrument(pool, "TOKENIZED_ASSET", Box::new(instrument))
-                        .await
+                    DatabaseQueries::add_instrument(
+                        pool,
+                        &trader_id,
+                        "TOKENIZED_ASSET",
+                        Box::new(instrument),
+                    )
+                    .await
                 }
             },
-            DatabaseQuery::AddOrder(event, client_id) => {
-                DatabaseQueries::add_order(pool, event, client_id).await
+            DatabaseQuery::AddOrder(trader_id, event, client_id) => {
+                DatabaseQueries::add_order(pool, &trader_id, event, client_id).await
             }
-            DatabaseQuery::AddOrderSnapshot(snapshot) => {
-                DatabaseQueries::add_order_snapshot(pool, snapshot).await
+            DatabaseQuery::AddOrderSnapshot(trader_id, snapshot) => {
+                DatabaseQueries::add_order_snapshot(pool, &trader_id, snapshot).await
             }
-            DatabaseQuery::AddPosition(position_id, event) => {
-                DatabaseQueries::add_position(pool, position_id, &event).await
+            DatabaseQuery::AddPosition(trader_id, position_id, event) => {
+                DatabaseQueries::add_position(pool, &trader_id, position_id, &event).await
             }
-            DatabaseQuery::AddPositionSnapshot(snapshot) => {
-                DatabaseQueries::add_position_snapshot(pool, snapshot).await
+            DatabaseQuery::AddPositionSnapshot(trader_id, snapshot) => {
+                DatabaseQueries::add_position_snapshot(pool, &trader_id, snapshot).await
             }
-            DatabaseQuery::AddAccount(event, updated) => {
-                DatabaseQueries::add_account(pool, updated, event).await
+            DatabaseQuery::AddAccount(trader_id, event, updated) => {
+                DatabaseQueries::add_account(pool, &trader_id, updated, event).await
             }
-            DatabaseQuery::AddSignal(signal) => DatabaseQueries::add_signal(pool, &signal).await,
-            DatabaseQuery::AddCustom(data) => DatabaseQueries::add_custom_data(pool, &data).await,
-            DatabaseQuery::AddQuote(quote) => DatabaseQueries::add_quote(pool, &quote).await,
-            DatabaseQuery::AddTrade(trade) => DatabaseQueries::add_trade(pool, &trade).await,
-            DatabaseQuery::AddBar(bar) => DatabaseQueries::add_bar(pool, &bar).await,
-            DatabaseQuery::UpdateOrder(event) => {
-                DatabaseQueries::add_order_event(pool, event.into_boxed(), None).await
+            DatabaseQuery::AddSignal(trader_id, signal) => {
+                DatabaseQueries::add_signal(pool, &trader_id, &signal).await
             }
-            DatabaseQuery::UpdatePosition(event) => {
-                DatabaseQueries::update_position(pool, &event).await
+            DatabaseQuery::AddCustom(trader_id, data) => {
+                DatabaseQueries::add_custom_data(pool, &trader_id, &data).await
             }
-            DatabaseQuery::IndexOrderPosition(client_order_id, position_id) => {
-                DatabaseQueries::index_order_position(pool, client_order_id, position_id).await
+            DatabaseQuery::AddQuote(trader_id, quote) => {
+                DatabaseQueries::add_quote(pool, &trader_id, &quote).await
+            }
+            DatabaseQuery::AddTrade(trader_id, trade) => {
+                DatabaseQueries::add_trade(pool, &trader_id, &trade).await
+            }
+            DatabaseQuery::AddBar(trader_id, bar) => {
+                DatabaseQueries::add_bar(pool, &trader_id, &bar).await
+            }
+            DatabaseQuery::UpdateOrder(trader_id, event) => {
+                DatabaseQueries::add_order_event(pool, &trader_id, event.into_boxed(), None).await
+            }
+            DatabaseQuery::UpdatePosition(trader_id, event) => {
+                DatabaseQueries::update_position(pool, &trader_id, &event).await
+            }
+            DatabaseQuery::IndexOrderPosition(trader_id, client_order_id, position_id) => {
+                DatabaseQueries::index_order_position(
+                    pool,
+                    &trader_id,
+                    client_order_id,
+                    position_id,
+                )
+                .await
             }
         };
 

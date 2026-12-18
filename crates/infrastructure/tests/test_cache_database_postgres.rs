@@ -610,10 +610,14 @@ mod serial_tests {
                     .unwrap()
                     .is_some_and(|loaded| loaded.events == position.events)
                     && pg_cache.load_positions().await.unwrap().len() == 1
-                    && DatabaseQueries::load_position_events(&pg_cache.pool, &position.id)
-                        .await
-                        .unwrap()
-                        .len()
+                    && DatabaseQueries::load_position_events(
+                        &pg_cache.pool,
+                        &pg_cache.trader_id,
+                        &position.id,
+                    )
+                    .await
+                    .unwrap()
+                    .len()
                         == 3
             },
             Duration::from_secs(5),
@@ -621,9 +625,13 @@ mod serial_tests {
         .await;
 
         let loaded = pg_cache.load_position(&position.id).await.unwrap().unwrap();
-        let events = DatabaseQueries::load_position_events(&pg_cache.pool, &position.id)
-            .await
-            .unwrap();
+        let events = DatabaseQueries::load_position_events(
+            &pg_cache.pool,
+            &pg_cache.trader_id,
+            &position.id,
+        )
+        .await
+        .unwrap();
 
         assert_entirely_equal(loaded, position.clone());
         assert_eq!(events, position.events.clone());
@@ -716,19 +724,26 @@ mod serial_tests {
 
         wait_until_async(
             || async {
-                let events =
-                    DatabaseQueries::load_position_events(&pg_cache.pool, &reopened_position.id)
-                        .await
-                        .unwrap();
+                let events = DatabaseQueries::load_position_events(
+                    &pg_cache.pool,
+                    &pg_cache.trader_id,
+                    &reopened_position.id,
+                )
+                .await
+                .unwrap();
                 events.len() == 1 && events[0].event_id == reopen_fill.event_id
             },
             Duration::from_secs(5),
         )
         .await;
 
-        let events = DatabaseQueries::load_position_events(&pg_cache.pool, &reopened_position.id)
-            .await
-            .unwrap();
+        let events = DatabaseQueries::load_position_events(
+            &pg_cache.pool,
+            &pg_cache.trader_id,
+            &reopened_position.id,
+        )
+        .await
+        .unwrap();
 
         assert_eq!(events, reopened_position.events.clone());
 
@@ -781,17 +796,20 @@ mod serial_tests {
             unreachable!();
         };
 
-        DatabaseQueries::add_position_event(&pg_cache.pool, &fill)
+        DatabaseQueries::add_position_event(&pg_cache.pool, &pg_cache.trader_id, &fill)
             .await
             .unwrap();
-        DatabaseQueries::add_position_event(&pg_cache.pool, &fill)
+        DatabaseQueries::add_position_event(&pg_cache.pool, &pg_cache.trader_id, &fill)
             .await
             .unwrap();
 
-        let events: Vec<OrderFilled> =
-            DatabaseQueries::load_position_events(&pg_cache.pool, &position_id)
-                .await
-                .unwrap();
+        let events: Vec<OrderFilled> = DatabaseQueries::load_position_events(
+            &pg_cache.pool,
+            &pg_cache.trader_id,
+            &position_id,
+        )
+        .await
+        .unwrap();
         let result = pg_cache.load_position(&position_id).await;
 
         assert_eq!(events.len(), 2);
@@ -834,7 +852,8 @@ mod serial_tests {
         };
         fill.position_id = None;
 
-        let result = DatabaseQueries::add_position_event(&pg_cache.pool, &fill).await;
+        let result =
+            DatabaseQueries::add_position_event(&pg_cache.pool, &pg_cache.trader_id, &fill).await;
 
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("no position_id"));
@@ -912,17 +931,17 @@ mod serial_tests {
             unreachable!();
         };
 
-        DatabaseQueries::add_position_event(&pg_cache.pool, &good_fill)
+        DatabaseQueries::add_position_event(&pg_cache.pool, &pg_cache.trader_id, &good_fill)
             .await
             .unwrap();
-        DatabaseQueries::add_position_event(&pg_cache.pool, &corrupt_fill)
+        DatabaseQueries::add_position_event(&pg_cache.pool, &pg_cache.trader_id, &corrupt_fill)
             .await
             .unwrap();
-        DatabaseQueries::add_position_event(&pg_cache.pool, &corrupt_fill)
+        DatabaseQueries::add_position_event(&pg_cache.pool, &pg_cache.trader_id, &corrupt_fill)
             .await
             .unwrap();
 
-        let positions = DatabaseQueries::load_positions(&pg_cache.pool)
+        let positions = DatabaseQueries::load_positions(&pg_cache.pool, &pg_cache.trader_id)
             .await
             .unwrap();
 
@@ -1058,7 +1077,8 @@ mod serial_tests {
         let mut pg_cache = get_test_pg_cache_database().await.unwrap();
         let event = cash_account_state_million_usd("1000000 USD", "100000 USD", "900000 USD");
 
-        let result = DatabaseQueries::add_account(&pg_cache.pool, true, event).await;
+        let result =
+            DatabaseQueries::add_account(&pg_cache.pool, &pg_cache.trader_id, true, event).await;
 
         assert!(result.is_err());
         assert!(
