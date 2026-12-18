@@ -2087,14 +2087,14 @@ async fn drain_buffer(
             DatabaseQuery::AddOrder(trader_id, event, client_id) => {
                 DatabaseQueries::add_order(pool, &trader_id, event, client_id).await
             }
-            DatabaseQuery::AddOrderSnapshot(trader_id, snapshot) => {
-                DatabaseQueries::add_order_snapshot(pool, &trader_id, snapshot).await
+            DatabaseQuery::AddOrderSnapshot(_, snapshot) => {
+                DatabaseQueries::add_order_snapshot(pool, snapshot).await
             }
             DatabaseQuery::AddPosition(trader_id, position_id, event) => {
                 DatabaseQueries::add_position(pool, &trader_id, position_id, &event).await
             }
-            DatabaseQuery::AddPositionSnapshot(trader_id, snapshot) => {
-                DatabaseQueries::add_position_snapshot(pool, &trader_id, snapshot).await
+            DatabaseQuery::AddPositionSnapshot(_, snapshot) => {
+                DatabaseQueries::add_position_snapshot(pool, snapshot).await
             }
             DatabaseQuery::AddAccount(trader_id, event, updated) => {
                 DatabaseQueries::add_account(pool, &trader_id, updated, event).await
@@ -2117,8 +2117,8 @@ async fn drain_buffer(
             DatabaseQuery::UpdateOrder(trader_id, event) => {
                 DatabaseQueries::add_order_event(pool, &trader_id, event.into_boxed(), None).await
             }
-            DatabaseQuery::UpdatePosition(trader_id, event) => {
-                DatabaseQueries::update_position(pool, &trader_id, &event).await
+            DatabaseQuery::UpdatePosition(_, event) => {
+                DatabaseQueries::update_position(pool, &event).await
             }
             DatabaseQuery::IndexOrderPosition(trader_id, client_order_id, position_id) => {
                 DatabaseQueries::index_order_position(

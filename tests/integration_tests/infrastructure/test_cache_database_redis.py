@@ -44,6 +44,7 @@ from nautilus_trader.model.enums import PositionSide
 from nautilus_trader.model.identifiers import ExecAlgorithmId
 from nautilus_trader.model.identifiers import PositionId
 from nautilus_trader.model.identifiers import TradeId
+from nautilus_trader.model.identifiers import TraderId
 from nautilus_trader.model.identifiers import Venue
 from nautilus_trader.model.objects import Currency
 from nautilus_trader.model.objects import Money
@@ -1141,12 +1142,8 @@ class TestCacheDatabaseAdapter:
         # Assert
         assert result == {}
 
-
-
     @pytest.mark.asyncio
     async def test_trader_flush_and_listing_preserve_another_owner(self):
-        from nautilus_trader.model.identifiers import TraderId
-
         other_id = TraderId("B-001")
         other = CacheDatabaseAdapter(
             trader_id=other_id,
@@ -1177,6 +1174,7 @@ class TestCacheDatabaseAdapter:
         assert self.database.traders() == [self.trader_id]
         assert self.database.flush_trader(self.trader_id) == 1
         assert self.database.traders() == []
+
 
 @pytest.mark.xdist_group(name="redis_integration")
 class TestRedisCacheDatabaseIntegrity:

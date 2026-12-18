@@ -20,6 +20,7 @@ mod serial_tests {
     use std::{collections::HashSet, str::FromStr, time::Duration};
 
     use bytes::Bytes;
+    use futures::FutureExt;
     use indexmap::indexmap;
     use nautilus_common::{
         cache::database::CacheDatabaseAdapter,
@@ -805,10 +806,10 @@ mod serial_tests {
             unreachable!();
         };
 
-        DatabaseQueries::add_position_event(&pg_cache.pool, &pg_cache.trader_id, &fill)
+        DatabaseQueries::add_position_event(&pg_cache.pool, &fill)
             .await
             .unwrap();
-        DatabaseQueries::add_position_event(&pg_cache.pool, &pg_cache.trader_id, &fill)
+        DatabaseQueries::add_position_event(&pg_cache.pool, &fill)
             .await
             .unwrap();
 
@@ -861,8 +862,7 @@ mod serial_tests {
         };
         fill.position_id = None;
 
-        let result =
-            DatabaseQueries::add_position_event(&pg_cache.pool, &pg_cache.trader_id, &fill).await;
+        let result = DatabaseQueries::add_position_event(&pg_cache.pool, &fill).await;
 
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("no position_id"));
@@ -942,13 +942,13 @@ mod serial_tests {
             unreachable!();
         };
 
-        DatabaseQueries::add_position_event(&pg_cache.pool, &pg_cache.trader_id, &good_fill)
+        DatabaseQueries::add_position_event(&pg_cache.pool, &good_fill)
             .await
             .unwrap();
-        DatabaseQueries::add_position_event(&pg_cache.pool, &pg_cache.trader_id, &corrupt_fill)
+        DatabaseQueries::add_position_event(&pg_cache.pool, &corrupt_fill)
             .await
             .unwrap();
-        DatabaseQueries::add_position_event(&pg_cache.pool, &pg_cache.trader_id, &corrupt_fill)
+        DatabaseQueries::add_position_event(&pg_cache.pool, &corrupt_fill)
             .await
             .unwrap();
 
@@ -1660,22 +1660,29 @@ mod serial_tests {
         let before_b = stored_trader_rows(&pg, "B-001").await;
         assert_eq!(before_a.len(), 18);
         assert_eq!(before_b.len(), 18);
-        sqlx::query("CREATE FUNCTION reject_trader_currency_delete() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'late flush failure'; END $$").execute(&pg).await.unwrap();
-        sqlx::query("CREATE TRIGGER reject_trader_currency_delete BEFORE DELETE ON currency FOR EACH ROW EXECUTE FUNCTION reject_trader_currency_delete()").execute(&pg).await.unwrap();
-        let error = DatabaseQueries::flush_trader(&pg, &TraderId::from("A-001"))
-            .await
-            .unwrap_err();
-        assert!(format!("{error:#}").contains("late flush failure"));
-        assert_eq!(stored_trader_rows(&pg, "A-001").await, before_a);
-        assert_eq!(stored_trader_rows(&pg, "B-001").await, before_b);
-        sqlx::query("DROP TRIGGER reject_trader_currency_delete ON currency")
+        let outcome = std::panic::AssertUnwindSafe(async {
+            sqlx::query("CREATE FUNCTION reject_trader_currency_delete() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'late flush failure'; END $$").execute(&pg).await.unwrap();
+            sqlx::query("CREATE TRIGGER reject_trader_currency_delete BEFORE DELETE ON currency FOR EACH ROW EXECUTE FUNCTION reject_trader_currency_delete()").execute(&pg).await.unwrap();
+            let error = DatabaseQueries::flush_trader(&pg, &TraderId::from("A-001"))
+                .await
+                .unwrap_err();
+            assert!(format!("{error:#}").contains("late flush failure"));
+            assert_eq!(stored_trader_rows(&pg, "A-001").await, before_a);
+            assert_eq!(stored_trader_rows(&pg, "B-001").await, before_b);
+        })
+        .catch_unwind()
+        .await;
+        sqlx::query("DROP TRIGGER IF EXISTS reject_trader_currency_delete ON currency")
             .execute(&pg)
             .await
             .unwrap();
-        sqlx::query("DROP FUNCTION reject_trader_currency_delete()")
+        sqlx::query("DROP FUNCTION IF EXISTS reject_trader_currency_delete()")
             .execute(&pg)
             .await
             .unwrap();
+        if let Err(panic) = outcome {
+            std::panic::resume_unwind(panic);
+        }
         assert_eq!(
             DatabaseQueries::flush_trader(&pg, &TraderId::from("A-001"))
                 .await
@@ -1755,114 +1762,123 @@ mod serial_tests {
         let mut options = get_postgres_connect_options(None, None, None, None, None);
         let admin = connect_test_pg(options.clone().into()).await.unwrap();
         let database = format!("st47_{}", UUID4::new().to_string().replace('-', ""));
-        sqlx::query(AssertSqlSafe(format!("CREATE DATABASE {database}")))
-            .execute(&admin)
-            .await
-            .unwrap();
-        options.database = database.clone();
-        let pg = connect_test_pg(options.into()).await.unwrap();
-        sqlx::raw_sql(AssertSqlSafe(include_str!("../../../schema/sql/types.sql")))
-            .execute(&pg)
-            .await
-            .unwrap();
-        sqlx::raw_sql(AssertSqlSafe(include_str!("../src/sql/cache_st46.sql")))
-            .execute(&pg)
-            .await
-            .unwrap();
-        sqlx::query("INSERT INTO trader(id) VALUES ('A-001'),('B-001')")
-            .execute(&pg)
-            .await
-            .unwrap();
-        sqlx::query("INSERT INTO general VALUES ('A-001','same',decode('00ff','hex')),('B-001','same',decode('ff00','hex'))").execute(&pg).await.unwrap();
-        sqlx::query("INSERT INTO currency(id) VALUES ('USD')")
-            .execute(&pg)
-            .await
-            .unwrap();
-        sqlx::query("INSERT INTO instrument(id,raw_symbol,base_currency,quote_currency,price_precision,price_increment,margin_init,margin_maint,ts_event,ts_init) VALUES ('SHARED','SHARED','USD','USD',2,'0.01','0','0','0','0')").execute(&pg).await.unwrap();
-        for sequence in [1_i64, 2] {
-            sqlx::query("INSERT INTO position_event(event_sequence,id,kind,trader_id,strategy_id,instrument_id,client_order_id,venue_order_id,account_id,trade_id,currency,order_type,order_side,last_px,last_qty,liquidity_side,position_id,ts_event,ts_init) VALUES ($1,'repeated-event','malformed',NULL,'S-001','SHARED','same-id','same-id','same-id','same-id','USD','MARKET','BUY','1','1','TAKER','same-position','0','0')").bind(sequence).execute(&pg).await.unwrap();
-        }
-        let owners = vec![
-            CacheOwnerAssignment {
-                table: "currency".into(),
-                key: "USD".into(),
-                traders: vec!["A-001".into(), "B-001".into()],
-            },
-            CacheOwnerAssignment {
-                table: "instrument".into(),
-                key: "SHARED".into(),
-                traders: vec!["A-001".into(), "B-001".into()],
-            },
-            CacheOwnerAssignment {
-                table: "position_event".into(),
-                key: "1".into(),
-                traders: vec!["A-001".into()],
-            },
-            CacheOwnerAssignment {
-                table: "position_event".into(),
-                key: "2".into(),
-                traders: vec!["B-001".into()],
-            },
-        ];
-        let mut connection = pg.acquire().await.unwrap();
-        assert!(
-            migrate_cache_owners(&mut connection, &owners[..3])
+        let outcome = std::panic::AssertUnwindSafe(async {
+            sqlx::query(AssertSqlSafe(format!("CREATE DATABASE {database}")))
+                .execute(&admin)
                 .await
-                .is_err()
-        );
-        let legacy_count: i64 = sqlx::query_scalar("SELECT count(*) FROM currency")
-            .fetch_one(&mut *connection)
-            .await
-            .unwrap();
-        assert_eq!(legacy_count, 1);
-        migrate_cache_owners(&mut connection, &owners)
-            .await
-            .unwrap();
-        for table in ["currency", "instrument"] {
-            let copied: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
-                "SELECT trader_id FROM {table} ORDER BY trader_id"
-            )))
-            .fetch_all(&mut *connection)
-            .await
-            .unwrap();
-            assert_eq!(copied, vec!["A-001", "B-001"]);
-        }
-        let events: Vec<(String, i64, String)> = sqlx::query_as(
-            "SELECT trader_id,event_sequence,id FROM position_event ORDER BY event_sequence",
-        )
-        .fetch_all(&mut *connection)
-        .await
-        .unwrap();
-        assert_eq!(
-            events,
-            vec![
-                ("A-001".into(), 1, "repeated-event".into()),
-                ("B-001".into(), 2, "repeated-event".into())
-            ]
-        );
-        let documents: Vec<(String, Vec<u8>)> =
-            sqlx::query_as("SELECT trader_id,value FROM general ORDER BY trader_id")
+                .unwrap();
+            options.database = database.clone();
+            let pg = connect_test_pg(options.into()).await.unwrap();
+            sqlx::raw_sql(AssertSqlSafe(include_str!("../../../schema/sql/types.sql")))
+                .execute(&pg)
+                .await
+                .unwrap();
+            sqlx::raw_sql(AssertSqlSafe(include_str!("../src/sql/cache_st46.sql")))
+                .execute(&pg)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO trader(id) VALUES ('A-001'),('B-001')")
+                .execute(&pg)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO general VALUES ('A-001','same',decode('00ff','hex')),('B-001','same',decode('ff00','hex'))").execute(&pg).await.unwrap();
+            sqlx::query("INSERT INTO currency(id) VALUES ('USD')")
+                .execute(&pg)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO instrument(id,raw_symbol,base_currency,quote_currency,price_precision,price_increment,margin_init,margin_maint,ts_event,ts_init) VALUES ('SHARED','SHARED','USD','USD',2,'0.01','0','0','0','0')").execute(&pg).await.unwrap();
+            for sequence in [1_i64, 2] {
+                sqlx::query("INSERT INTO position_event(event_sequence,id,kind,trader_id,strategy_id,instrument_id,client_order_id,venue_order_id,account_id,trade_id,currency,order_type,order_side,last_px,last_qty,liquidity_side,position_id,ts_event,ts_init) VALUES ($1,'repeated-event','malformed',NULL,'S-001','SHARED','same-id','same-id','same-id','same-id','USD','MARKET','BUY','1','1','TAKER','same-position','0','0')").bind(sequence).execute(&pg).await.unwrap();
+            }
+            let owners = vec![
+                CacheOwnerAssignment {
+                    table: "currency".into(),
+                    key: "USD".into(),
+                    traders: vec!["A-001".into(), "B-001".into()],
+                },
+                CacheOwnerAssignment {
+                    table: "instrument".into(),
+                    key: "SHARED".into(),
+                    traders: vec!["A-001".into(), "B-001".into()],
+                },
+                CacheOwnerAssignment {
+                    table: "position_event".into(),
+                    key: "1".into(),
+                    traders: vec!["A-001".into()],
+                },
+                CacheOwnerAssignment {
+                    table: "position_event".into(),
+                    key: "2".into(),
+                    traders: vec!["B-001".into()],
+                },
+            ];
+            let mut connection = pg.acquire().await.unwrap();
+            assert!(
+                migrate_cache_owners(&mut connection, &owners[..3])
+                    .await
+                    .is_err()
+            );
+            let legacy_count: i64 = sqlx::query_scalar("SELECT count(*) FROM currency")
+                .fetch_one(&mut *connection)
+                .await
+                .unwrap();
+            assert_eq!(legacy_count, 1);
+            migrate_cache_owners(&mut connection, &owners)
+                .await
+                .unwrap();
+            for table in ["currency", "instrument"] {
+                let copied: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+                    "SELECT trader_id FROM {table} ORDER BY trader_id"
+                )))
                 .fetch_all(&mut *connection)
                 .await
                 .unwrap();
-        assert_eq!(
-            documents,
-            vec![
-                ("A-001".into(), vec![0, 255]),
-                ("B-001".into(), vec![255, 0])
-            ]
-        );
-        assert!(
-            migrate_cache_owners(&mut connection, &owners)
-                .await
-                .is_err()
-        );
-        drop(connection);
-        pg.close().await;
-        sqlx::query(AssertSqlSafe(format!("DROP DATABASE {database}")))
-            .execute(&admin)
+                assert_eq!(copied, vec!["A-001", "B-001"]);
+            }
+            let events: Vec<(String, i64, String)> = sqlx::query_as(
+                "SELECT trader_id,event_sequence,id FROM position_event ORDER BY event_sequence",
+            )
+            .fetch_all(&mut *connection)
             .await
             .unwrap();
+            assert_eq!(
+                events,
+                vec![
+                    ("A-001".into(), 1, "repeated-event".into()),
+                    ("B-001".into(), 2, "repeated-event".into())
+                ]
+            );
+            let documents: Vec<(String, Vec<u8>)> =
+                sqlx::query_as("SELECT trader_id,value FROM general ORDER BY trader_id")
+                    .fetch_all(&mut *connection)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                documents,
+                vec![
+                    ("A-001".into(), vec![0, 255]),
+                    ("B-001".into(), vec![255, 0])
+                ]
+            );
+            assert!(
+                migrate_cache_owners(&mut connection, &owners)
+                    .await
+                    .is_err()
+            );
+            drop(connection);
+            pg.close().await;
+        })
+        .catch_unwind()
+        .await;
+        sqlx::query(AssertSqlSafe(format!(
+            "DROP DATABASE IF EXISTS {database} WITH (FORCE)"
+        )))
+        .execute(&admin)
+        .await
+        .unwrap();
         admin.close().await;
+        if let Err(panic) = outcome {
+            std::panic::resume_unwind(panic);
+        }
     }
 }

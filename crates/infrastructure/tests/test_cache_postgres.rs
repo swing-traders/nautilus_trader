@@ -28,6 +28,7 @@ mod serial_tests {
 
     use ahash::AHashMap;
     use bytes::Bytes;
+    use futures::FutureExt;
     use nautilus_common::{cache::database::CacheDatabaseAdapter, testing::wait_until_async};
     use nautilus_core::UUID4;
     use nautilus_infrastructure::sql::{
@@ -657,29 +658,38 @@ mod serial_tests {
         database.flush().unwrap();
         let control = &database.pool;
         sqlx::query("INSERT INTO general VALUES ('A-001','same',decode('00ff','hex')),('B-001','same',decode('ff00','hex'))").execute(control).await.unwrap();
-        sqlx::query("CREATE FUNCTION terminate_trader_delete() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_terminate_backend(pg_backend_pid()); RETURN OLD; END $$").execute(control).await.unwrap();
-        sqlx::query("CREATE TRIGGER terminate_trader_delete BEFORE DELETE ON general FOR EACH ROW EXECUTE FUNCTION terminate_trader_delete()").execute(control).await.unwrap();
-        let pool = single_maintenance_connection().await;
-        let owner = TraderId::from("A-001");
-        let error = tokio::time::timeout(
-            Duration::from_secs(5),
-            DatabaseQueries::flush_trader(&pool, &owner),
-        )
-        .await
-        .unwrap()
-        .unwrap_err()
-        .to_string();
-        assert!(error.contains("rollback failed"), "{error}");
-        wait_until_async(|| async { pool.size() == 0 }, Duration::from_secs(5)).await;
-        assert_eq!(pool.num_idle(), 0);
-        sqlx::query("DROP TRIGGER terminate_trader_delete ON general")
+        let outcome = std::panic::AssertUnwindSafe(async {
+            sqlx::query("CREATE FUNCTION terminate_trader_delete() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_terminate_backend(pg_backend_pid()); RETURN OLD; END $$").execute(control).await.unwrap();
+            sqlx::query("CREATE TRIGGER terminate_trader_delete BEFORE DELETE ON general FOR EACH ROW EXECUTE FUNCTION terminate_trader_delete()").execute(control).await.unwrap();
+            let pool = single_maintenance_connection().await;
+            let owner = TraderId::from("A-001");
+            let error = tokio::time::timeout(
+                Duration::from_secs(5),
+                DatabaseQueries::flush_trader(&pool, &owner),
+            )
+            .await
+            .unwrap()
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains("rollback failed"), "{error}");
+            wait_until_async(|| async { pool.size() == 0 }, Duration::from_secs(5)).await;
+            assert_eq!(pool.num_idle(), 0);
+            (pool, owner)
+        })
+        .catch_unwind()
+        .await;
+        sqlx::query("DROP TRIGGER IF EXISTS terminate_trader_delete ON general")
             .execute(control)
             .await
             .unwrap();
-        sqlx::query("DROP FUNCTION terminate_trader_delete()")
+        sqlx::query("DROP FUNCTION IF EXISTS terminate_trader_delete()")
             .execute(control)
             .await
             .unwrap();
+        let (pool, owner) = match outcome {
+            Ok(pool) => pool,
+            Err(panic) => std::panic::resume_unwind(panic),
+        };
         let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM general")
             .fetch_one(control)
             .await
@@ -704,53 +714,63 @@ mod serial_tests {
             .await
             .unwrap();
         sqlx::query("INSERT INTO general VALUES ('A-001','same',decode('00ff','hex')),('B-001','same',decode('ff00','hex'))").execute(control).await.unwrap();
-        let mut gate = control.acquire().await.unwrap();
-        sqlx::query("SELECT pg_advisory_lock(474747)")
-            .execute(&mut *gate)
-            .await
-            .unwrap();
-        sqlx::query("CREATE FUNCTION wait_for_trader_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_advisory_xact_lock(474747); RETURN OLD; END $$").execute(control).await.unwrap();
-        sqlx::query("CREATE CONSTRAINT TRIGGER wait_for_trader_commit AFTER DELETE ON trader DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION wait_for_trader_commit()").execute(control).await.unwrap();
-        let pool = single_maintenance_connection().await;
-        let process_id: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-        let owner = TraderId::from("A-001");
-        let mut operation = Box::pin(DatabaseQueries::flush_trader(&pool, &owner));
-        wait_for_blocked_flush(control, process_id, "COMMIT", &mut operation).await;
-        drop(operation);
-        wait_until_async(|| async { pool.size() == 0 }, Duration::from_secs(5)).await;
-        sqlx::query("SELECT pg_advisory_unlock(474747)")
-            .execute(&mut *gate)
-            .await
-            .unwrap();
-        drop(gate);
-        wait_until_async(
-            || async {
-                !sqlx::query_scalar::<_, bool>(
-                    "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid=$1)",
-                )
-                .bind(process_id)
-                .fetch_one(control)
+        let outcome = std::panic::AssertUnwindSafe(async {
+            let mut gate = control.acquire().await.unwrap();
+            gate.close_on_drop();
+            sqlx::query("SELECT pg_advisory_lock(474747)")
+                .execute(&mut *gate)
                 .await
-                .unwrap()
-            },
-            Duration::from_secs(5),
-        )
+                .unwrap();
+            sqlx::query("CREATE FUNCTION wait_for_trader_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_advisory_xact_lock(474747); RETURN OLD; END $$").execute(control).await.unwrap();
+            sqlx::query("CREATE CONSTRAINT TRIGGER wait_for_trader_commit AFTER DELETE ON trader DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION wait_for_trader_commit()").execute(control).await.unwrap();
+            let pool = single_maintenance_connection().await;
+            let process_id: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            let owner = TraderId::from("A-001");
+            let mut operation = Box::pin(DatabaseQueries::flush_trader(&pool, &owner));
+            wait_for_blocked_flush(control, process_id, "COMMIT", &mut operation).await;
+            drop(operation);
+            wait_until_async(|| async { pool.size() == 0 }, Duration::from_secs(5)).await;
+            sqlx::query("SELECT pg_advisory_unlock(474747)")
+                .execute(&mut *gate)
+                .await
+                .unwrap();
+            drop(gate);
+            wait_until_async(
+                || async {
+                    !sqlx::query_scalar::<_, bool>(
+                        "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid=$1)",
+                    )
+                    .bind(process_id)
+                    .fetch_one(control)
+                    .await
+                    .unwrap()
+                },
+                Duration::from_secs(5),
+            )
+            .await;
+            let a: (i64,i64) = sqlx::query_as("SELECT (SELECT count(*) FROM general WHERE trader_id='A-001'),(SELECT count(*) FROM trader WHERE id='A-001')").fetch_one(control).await.unwrap();
+            assert!(a == (0, 0) || a == (1, 1), "partial transaction: {a:?}");
+            let b: (i64,i64) = sqlx::query_as("SELECT (SELECT count(*) FROM general WHERE trader_id='B-001'),(SELECT count(*) FROM trader WHERE id='B-001')").fetch_one(control).await.unwrap();
+            assert_eq!(b, (1, 1));
+            (pool, owner)
+        })
+        .catch_unwind()
         .await;
-        let a: (i64,i64) = sqlx::query_as("SELECT (SELECT count(*) FROM general WHERE trader_id='A-001'),(SELECT count(*) FROM trader WHERE id='A-001')").fetch_one(control).await.unwrap();
-        assert!(a == (0, 0) || a == (1, 1), "partial transaction: {a:?}");
-        let b: (i64,i64) = sqlx::query_as("SELECT (SELECT count(*) FROM general WHERE trader_id='B-001'),(SELECT count(*) FROM trader WHERE id='B-001')").fetch_one(control).await.unwrap();
-        assert_eq!(b, (1, 1));
-        sqlx::query("DROP TRIGGER wait_for_trader_commit ON trader")
+        sqlx::query("DROP TRIGGER IF EXISTS wait_for_trader_commit ON trader")
             .execute(control)
             .await
             .unwrap();
-        sqlx::query("DROP FUNCTION wait_for_trader_commit()")
+        sqlx::query("DROP FUNCTION IF EXISTS wait_for_trader_commit()")
             .execute(control)
             .await
             .unwrap();
+        let (pool, owner) = match outcome {
+            Ok(pool) => pool,
+            Err(panic) => std::panic::resume_unwind(panic),
+        };
         assert!(DatabaseQueries::flush_trader(&pool, &owner).await.unwrap() <= 2);
         pool.close().await;
         database.flush().unwrap();

@@ -728,11 +728,7 @@ impl DatabaseQueries {
         clippy::too_many_lines,
         reason = "order snapshot persistence maps the full database schema in one transaction"
     )]
-    pub async fn add_order_snapshot(
-        pool: &PgPool,
-        _trader_id: &TraderId,
-        snapshot: OrderSnapshot,
-    ) -> anyhow::Result<()> {
+    pub async fn add_order_snapshot(pool: &PgPool, snapshot: OrderSnapshot) -> anyhow::Result<()> {
         let mut transaction = pool.begin().await?;
 
         // Insert trader if it does not exist
@@ -893,7 +889,6 @@ impl DatabaseQueries {
     /// Returns an error if the SQL INSERT or UPDATE operation fails, or if beginning the transaction fails.
     pub async fn add_position_snapshot(
         pool: &PgPool,
-        _trader_id: &TraderId,
         snapshot: PositionSnapshot,
     ) -> anyhow::Result<()> {
         let mut transaction = pool.begin().await?;
@@ -1256,7 +1251,7 @@ impl DatabaseQueries {
             .map(|_| ())
             .map_err(|e| anyhow::anyhow!("Failed to delete position_event rows: {e}"))?;
 
-        Self::insert_position_event(&mut transaction, trader_id, event).await?;
+        Self::insert_position_event(&mut transaction, event).await?;
         transaction
             .commit()
             .await
@@ -1268,14 +1263,10 @@ impl DatabaseQueries {
     /// # Errors
     ///
     /// Returns an error if the fill is invalid or if the SQL operations fail.
-    pub async fn update_position(
-        pool: &PgPool,
-        trader_id: &TraderId,
-        event: &OrderFilled,
-    ) -> anyhow::Result<()> {
+    pub async fn update_position(pool: &PgPool, event: &OrderFilled) -> anyhow::Result<()> {
         let mut transaction = pool.begin().await?;
 
-        Self::insert_position_event(&mut transaction, trader_id, event).await?;
+        Self::insert_position_event(&mut transaction, event).await?;
         transaction
             .commit()
             .await
@@ -1287,14 +1278,10 @@ impl DatabaseQueries {
     /// # Errors
     ///
     /// Returns an error if the SQL INSERT operation fails.
-    pub async fn add_position_event(
-        pool: &PgPool,
-        trader_id: &TraderId,
-        event: &OrderFilled,
-    ) -> anyhow::Result<()> {
+    pub async fn add_position_event(pool: &PgPool, event: &OrderFilled) -> anyhow::Result<()> {
         let mut transaction = pool.begin().await?;
 
-        Self::insert_position_event(&mut transaction, trader_id, event).await?;
+        Self::insert_position_event(&mut transaction, event).await?;
         transaction
             .commit()
             .await
@@ -1414,7 +1401,6 @@ impl DatabaseQueries {
 
     async fn insert_position_event(
         transaction: &mut Transaction<'_, Postgres>,
-        _trader_id: &TraderId,
         event: &OrderFilled,
     ) -> anyhow::Result<()> {
         let position_id = Self::event_position_id(event)?;
