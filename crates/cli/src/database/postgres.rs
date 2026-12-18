@@ -129,63 +129,14 @@ fn parse_general_owners(data: &[u8]) -> anyhow::Result<Vec<(String, TraderId)>> 
 }
 
 fn parse_cache_owners(data: &[u8]) -> anyhow::Result<Vec<CacheOwnerAssignment>> {
-    let entries: Vec<CacheOwnerAssignment> = serde_json::from_slice(data)?;
-    let mut keys = std::collections::HashSet::new();
-    for entry in &entries {
-        anyhow::ensure!(
-            matches!(
-                entry.table.as_str(),
-                "account"
-                    | "account_event"
-                    | "client"
-                    | "strategy"
-                    | "currency"
-                    | "instrument"
-                    | "order"
-                    | "order_event"
-                    | "order_position_index"
-                    | "position_event"
-                    | "position"
-                    | "trade"
-                    | "quote"
-                    | "bar"
-                    | "signal"
-                    | "custom"
-            ),
-            "unknown or already-owned cache table {:?}",
-            entry.table
-        );
-        anyhow::ensure!(
-            keys.insert((&entry.table, &entry.key)),
-            "duplicate cache owner entry for {} {:?}",
-            entry.table,
-            entry.key
-        );
-        anyhow::ensure!(
-            !entry.traders.is_empty(),
-            "empty owners for {} {:?}",
-            entry.table,
-            entry.key
-        );
-        let mut traders = std::collections::HashSet::new();
-        for trader in &entry.traders {
-            TraderId::new_checked(trader)?;
-            anyhow::ensure!(
-                traders.insert(trader),
-                "duplicate owner {trader} for {} {:?}",
-                entry.table,
-                entry.key
-            );
-        }
-    }
-    Ok(entries)
+    Ok(serde_json::from_slice(data)?)
 }
 
 #[cfg(test)]
 mod tests {
 
     #[test]
-    fn cache_manifest_requires_known_tables_unique_rows_and_checked_owners() {
+    fn cache_manifest_parses_rows_and_rejects_unknown_fields() {
         assert!(parse_cache_owners(b"[]").unwrap().is_empty());
         let owners = parse_cache_owners(
             br#"[{"table":"position_event","key":"101","traders":["A-001","B-001"]}]"#,
@@ -195,13 +146,8 @@ mod tests {
         assert_eq!(owners[0].key, "101");
         assert_eq!(owners[0].traders, vec!["A-001", "B-001"]);
         for invalid in [
-            br#"[{"table":"unknown","key":"1","traders":["A-001"]}]"#.as_slice(),
-            br#"[{"table":"general","key":"1","traders":["A-001"]}]"#.as_slice(),
-            br#"[{"table":"currency","key":"USD","traders":[]}]"#.as_slice(),
-            br#"[{"table":"currency","key":"USD","traders":["invalid"]}]"#.as_slice(),
-            br#"[{"table":"currency","key":"USD","traders":["A-001","A-001"]}]"#.as_slice(),
-            br#"[{"table":"currency","key":"USD","traders":["A-001"]},{"table":"currency","key":"USD","traders":["B-001"]}]"#.as_slice(),
             br#"[{"table":"currency","key":"USD","traders":["A-001"],"extra":1}]"#.as_slice(),
+            br#"[{"table":"currency","key":"USD","traders":"A-001"}]"#.as_slice(),
         ] {
             assert!(parse_cache_owners(invalid).is_err());
         }

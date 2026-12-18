@@ -4925,15 +4925,12 @@ mod trader_tests {
         }
     }
     #[test]
-    fn unsupported_prefix_profile_refuses_before_commands_or_memory_can_change() {
+    fn trader_prefix_validation_refuses_unprefixed_storage_and_allows_instances() {
         let config = CacheConfig {
             use_trader_prefix: false,
             ..Default::default()
         };
-        let con = ConnectionDouble::default();
         assert!(RedisCacheDatabase::require_trader_prefix(&config).is_err());
-        assert!(con.commands.is_empty());
-        assert!(con.keys.is_empty());
         for instance in [false, true] {
             assert!(
                 RedisCacheDatabase::require_trader_prefix(&CacheConfig {

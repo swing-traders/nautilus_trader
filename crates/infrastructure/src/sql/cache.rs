@@ -844,7 +844,7 @@ pub(crate) async fn check_schema_migrated(pool: &PgPool) -> Result<(), sqlx::Err
         .await
         .map_err(|error| {
             sqlx::Error::Configuration(
-                format!("{error:#}: run `nautilus database migrate-cache --owners PATH`").into(),
+                format!("{error:#}: for a pre-st.46 database run `nautilus database migrate-general --owners PATH` first, then `nautilus database migrate-cache --owners PATH`; an st.46 database needs only migrate-cache").into(),
             )
         })?;
     let stale: Vec<String> = sqlx::query_scalar(
