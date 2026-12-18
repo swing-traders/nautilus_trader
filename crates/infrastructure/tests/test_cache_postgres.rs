@@ -118,6 +118,7 @@ mod serial_tests {
 
         let instrument = currency_pair_ethusdt();
         let market_order = OrderTestBuilder::new(OrderType::Market)
+            .trader_id(database.trader_id)
             .instrument_id(instrument.id())
             .side(OrderSide::Buy)
             .quantity(Quantity::from("1.0"))
@@ -169,12 +170,14 @@ mod serial_tests {
         let client_id = ClientId::new("TEST");
         let position_id = PositionId::new("P-19700101-0000-001-001-1");
         let order_1 = OrderTestBuilder::new(OrderType::Market)
+            .trader_id(database.trader_id)
             .instrument_id(instrument.id())
             .side(OrderSide::Buy)
             .quantity(Quantity::from("1.0"))
             .client_order_id(ClientOrderId::new("O-19700101-0000-001-001-1"))
             .build();
         let order_2 = OrderTestBuilder::new(OrderType::Market)
+            .trader_id(database.trader_id)
             .instrument_id(instrument.id())
             .side(OrderSide::Sell)
             .quantity(Quantity::from("1.0"))
@@ -246,12 +249,14 @@ mod serial_tests {
         database.add_instrument(&instrument).unwrap();
 
         let open_order = OrderTestBuilder::new(OrderType::Market)
+            .trader_id(database.trader_id)
             .instrument_id(instrument.id())
             .side(OrderSide::Buy)
             .quantity(Quantity::from("1.0"))
             .client_order_id(ClientOrderId::new("O-PG-CACHE-POSITION-001"))
             .build();
         let close_order = OrderTestBuilder::new(OrderType::Market)
+            .trader_id(database.trader_id)
             .instrument_id(instrument.id())
             .side(OrderSide::Sell)
             .quantity(Quantity::from("1.0"))

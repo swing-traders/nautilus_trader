@@ -550,12 +550,14 @@ impl DatabaseQueries {
         pool: &PgPool,
         trader_id: &TraderId,
     ) -> anyhow::Result<Vec<Currency>> {
-        sqlx::query_as::<_, CurrencyModel>("SELECT * FROM currency WHERE trader_id = $1 ORDER BY id ASC")
-            .bind(trader_id.as_str())
-            .fetch_all(pool)
-            .await
-            .map(|rows| rows.into_iter().map(|row| row.0).collect())
-            .map_err(|e| anyhow::anyhow!("Failed to load currencies: {e}"))
+        sqlx::query_as::<_, CurrencyModel>(
+            "SELECT * FROM currency WHERE trader_id = $1 ORDER BY id ASC",
+        )
+        .bind(trader_id.as_str())
+        .fetch_all(pool)
+        .await
+        .map(|rows| rows.into_iter().map(|row| row.0).collect())
+        .map_err(|e| anyhow::anyhow!("Failed to load currencies: {e}"))
     }
 
     /// Loads a single `Currency` entry by `code` via the provided `pool`.
@@ -568,13 +570,15 @@ impl DatabaseQueries {
         trader_id: &TraderId,
         code: &str,
     ) -> anyhow::Result<Option<Currency>> {
-        sqlx::query_as::<_, CurrencyModel>("SELECT * FROM currency WHERE trader_id = $1 AND id = $2")
-            .bind(trader_id.as_str())
-            .bind(code)
-            .fetch_optional(pool)
-            .await
-            .map(|currency| currency.map(|row| row.0))
-            .map_err(|e| anyhow::anyhow!("Failed to load currency: {e}"))
+        sqlx::query_as::<_, CurrencyModel>(
+            "SELECT * FROM currency WHERE trader_id = $1 AND id = $2",
+        )
+        .bind(trader_id.as_str())
+        .bind(code)
+        .fetch_optional(pool)
+        .await
+        .map(|currency| currency.map(|row| row.0))
+        .map_err(|e| anyhow::anyhow!("Failed to load currency: {e}"))
     }
 
     /// Inserts or updates an `InstrumentAny` entry via the provided `pool`.
@@ -667,15 +671,17 @@ impl DatabaseQueries {
         trader_id: &TraderId,
         instrument_id: &InstrumentId,
     ) -> anyhow::Result<Option<InstrumentAny>> {
-        sqlx::query_as::<_, InstrumentAnyModel>("SELECT * FROM instrument WHERE trader_id = $1 AND id = $2")
-            .bind(trader_id.as_str())
-            .bind(instrument_id.to_string())
-            .fetch_optional(pool)
-            .await
-            .map(|instrument| instrument.map(|row| row.0))
-            .map_err(|e| {
-                anyhow::anyhow!("Failed to load instrument with id {instrument_id},error is: {e}")
-            })
+        sqlx::query_as::<_, InstrumentAnyModel>(
+            "SELECT * FROM instrument WHERE trader_id = $1 AND id = $2",
+        )
+        .bind(trader_id.as_str())
+        .bind(instrument_id.to_string())
+        .fetch_optional(pool)
+        .await
+        .map(|instrument| instrument.map(|row| row.0))
+        .map_err(|e| {
+            anyhow::anyhow!("Failed to load instrument with id {instrument_id},error is: {e}")
+        })
     }
 
     /// Loads all `InstrumentAny` entries via the provided `pool`.
@@ -969,13 +975,15 @@ impl DatabaseQueries {
         trader_id: &TraderId,
         position_id: &PositionId,
     ) -> anyhow::Result<Option<PositionSnapshot>> {
-        sqlx::query_as::<_, PositionSnapshotModel>(r#"SELECT * FROM "position" WHERE trader_id = $1 AND id = $2"#)
-            .bind(trader_id.as_str())
-            .bind(position_id.to_string())
-            .fetch_optional(pool)
-            .await
-            .map(|model| model.map(|m| m.0))
-            .map_err(|e| anyhow::anyhow!("Failed to load position snapshot: {e}"))
+        sqlx::query_as::<_, PositionSnapshotModel>(
+            r#"SELECT * FROM "position" WHERE trader_id = $1 AND id = $2"#,
+        )
+        .bind(trader_id.as_str())
+        .bind(position_id.to_string())
+        .fetch_optional(pool)
+        .await
+        .map(|model| model.map(|m| m.0))
+        .map_err(|e| anyhow::anyhow!("Failed to load position snapshot: {e}"))
     }
 
     /// Checks if an `OrderInitialized` event exists for the given `client_order_id` via the provided `pool`.
@@ -1906,7 +1914,7 @@ impl DatabaseQueries {
         })?;
         sqlx::query("INSERT INTO public.trader (id) VALUES ($1) ON CONFLICT (id) DO NOTHING")
             .bind(trader_id.as_str())
-        .execute(&mut *transaction)
+            .execute(&mut *transaction)
             .await
             .map_err(|e| {
                 anyhow::anyhow!("Failed to insert trader for order_position_index table: {e}")
@@ -1983,7 +1991,7 @@ impl DatabaseQueries {
             .map_err(|e| anyhow::anyhow!("Failed to begin transaction for signal table: {e}"))?;
         sqlx::query("INSERT INTO public.trader (id) VALUES ($1) ON CONFLICT (id) DO NOTHING")
             .bind(trader_id.as_str())
-        .execute(&mut *transaction)
+            .execute(&mut *transaction)
             .await
             .map_err(|e| anyhow::anyhow!("Failed to insert trader for signal table: {e}"))?;
 
@@ -2076,7 +2084,7 @@ impl DatabaseQueries {
             .map_err(|e| anyhow::anyhow!("Failed to begin transaction for custom table: {e}"))?;
         sqlx::query("INSERT INTO public.trader (id) VALUES ($1) ON CONFLICT (id) DO NOTHING")
             .bind(trader_id.as_str())
-        .execute(&mut *transaction)
+            .execute(&mut *transaction)
             .await
             .map_err(|e| anyhow::anyhow!("Failed to insert trader for custom table: {e}"))?;
 

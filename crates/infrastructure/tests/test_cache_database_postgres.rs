@@ -394,12 +394,14 @@ mod serial_tests {
         let instrument = currency_pair_ethusdt();
 
         let market_order = OrderTestBuilder::new(OrderType::Market)
+            .trader_id(pg_cache.trader_id)
             .client_order_id(client_order_id_1)
             .instrument_id(instrument.id())
             .side(OrderSide::Buy)
             .quantity(Quantity::from("1.0"))
             .build();
         let limit_order = OrderTestBuilder::new(OrderType::Limit)
+            .trader_id(pg_cache.trader_id)
             .client_order_id(client_order_id_2)
             .instrument_id(instrument.id())
             .side(OrderSide::Sell)
@@ -532,18 +534,21 @@ mod serial_tests {
         pg_cache.add_instrument(&instrument).unwrap();
 
         let open_order = OrderTestBuilder::new(OrderType::Market)
+            .trader_id(pg_cache.trader_id)
             .instrument_id(instrument.id())
             .side(OrderSide::Buy)
             .quantity(Quantity::from("1.0"))
             .client_order_id(ClientOrderId::new("O-PG-POSITION-001"))
             .build();
         let increase_order = OrderTestBuilder::new(OrderType::Market)
+            .trader_id(pg_cache.trader_id)
             .instrument_id(instrument.id())
             .side(OrderSide::Buy)
             .quantity(Quantity::from("1.0"))
             .client_order_id(ClientOrderId::new("O-PG-POSITION-002"))
             .build();
         let close_order = OrderTestBuilder::new(OrderType::Market)
+            .trader_id(pg_cache.trader_id)
             .instrument_id(instrument.id())
             .side(OrderSide::Sell)
             .quantity(Quantity::from("2.0"))
@@ -652,18 +657,21 @@ mod serial_tests {
         pg_cache.add_instrument(&instrument).unwrap();
 
         let open_order = OrderTestBuilder::new(OrderType::Market)
+            .trader_id(pg_cache.trader_id)
             .instrument_id(instrument.id())
             .side(OrderSide::Buy)
             .quantity(Quantity::from("1.0"))
             .client_order_id(ClientOrderId::new("O-PG-NETTING-001"))
             .build();
         let close_order = OrderTestBuilder::new(OrderType::Market)
+            .trader_id(pg_cache.trader_id)
             .instrument_id(instrument.id())
             .side(OrderSide::Sell)
             .quantity(Quantity::from("1.0"))
             .client_order_id(ClientOrderId::new("O-PG-NETTING-002"))
             .build();
         let reopen_order = OrderTestBuilder::new(OrderType::Market)
+            .trader_id(pg_cache.trader_id)
             .instrument_id(instrument.id())
             .side(OrderSide::Buy)
             .quantity(Quantity::from("1.0"))
@@ -775,6 +783,7 @@ mod serial_tests {
         .await;
 
         let order = OrderTestBuilder::new(OrderType::Market)
+            .trader_id(pg_cache.trader_id)
             .instrument_id(instrument.id())
             .side(OrderSide::Buy)
             .quantity(Quantity::from("1.0"))
@@ -886,12 +895,14 @@ mod serial_tests {
         .await;
 
         let good_order = OrderTestBuilder::new(OrderType::Market)
+            .trader_id(pg_cache.trader_id)
             .instrument_id(instrument.id())
             .side(OrderSide::Buy)
             .quantity(Quantity::from("1.0"))
             .client_order_id(ClientOrderId::new("O-PG-GOOD-POSITION"))
             .build();
         let corrupt_order = OrderTestBuilder::new(OrderType::Market)
+            .trader_id(pg_cache.trader_id)
             .instrument_id(instrument.id())
             .side(OrderSide::Buy)
             .quantity(Quantity::from("1.0"))
@@ -971,6 +982,7 @@ mod serial_tests {
         pg_cache.add_instrument(&instrument).unwrap();
 
         let mut market_order = OrderTestBuilder::new(OrderType::Market)
+            .trader_id(pg_cache.trader_id)
             .instrument_id(instrument.id())
             .side(OrderSide::Buy)
             .quantity(Quantity::from("1.0"))
@@ -1282,6 +1294,7 @@ mod serial_tests {
         pg_cache.add_instrument(&instrument).unwrap();
 
         let order = OrderTestBuilder::new(OrderType::Market)
+            .trader_id(pg_cache.trader_id)
             .client_order_id(client_order_id)
             .instrument_id(instrument.id())
             .side(OrderSide::Buy)
@@ -1311,6 +1324,7 @@ mod serial_tests {
         pg_cache.add_instrument(&instrument).unwrap();
 
         let order = OrderTestBuilder::new(OrderType::Market)
+            .trader_id(pg_cache.trader_id)
             .client_order_id(client_order_id)
             .instrument_id(instrument.id())
             .side(OrderSide::Buy)
@@ -1457,6 +1471,11 @@ mod serial_tests {
         // test, even on panic.
         let mut tx = pg.begin().await.unwrap();
 
+        sqlx::query("INSERT INTO trader (id) VALUES ('TESTER-000') ON CONFLICT (id) DO NOTHING")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+
         sqlx::query(
             r#"ALTER TABLE "order"
                ALTER COLUMN avg_px TYPE DOUBLE PRECISION USING avg_px::float8,
@@ -1467,9 +1486,9 @@ mod serial_tests {
         .unwrap();
 
         sqlx::query(
-            r#"INSERT INTO "order" (id, strategy_id, client_order_id, order_type, order_side,
+            r#"INSERT INTO "order" (id, trader_id, strategy_id, client_order_id, order_type, order_side,
                quantity, time_in_force, status, avg_px, slippage, init_id, ts_init, ts_last)
-               VALUES ('O-LEGACY-FLOAT', 'S-1', 'O-LEGACY-FLOAT', 'MARKET', 'BUY', '1', 'GTC',
+               VALUES ('O-LEGACY-FLOAT', 'TESTER-000', 'S-1', 'O-LEGACY-FLOAT', 'MARKET', 'BUY', '1', 'GTC',
                'FILLED', $1, $2, 'i', '0', '0')"#,
         )
         .bind(LEGACY_AVG_PX.parse::<f64>().unwrap())
@@ -1520,6 +1539,7 @@ mod serial_tests {
         pg_cache.add_instrument(&instrument).unwrap();
 
         let order = OrderTestBuilder::new(OrderType::Market)
+            .trader_id(pg_cache.trader_id)
             .client_order_id(client_order_id)
             .instrument_id(instrument.id())
             .side(OrderSide::Buy)
