@@ -2439,7 +2439,7 @@ mod serial_tests {
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) mod test_proxy {
     use std::sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     };
 
@@ -2472,6 +2472,8 @@ pub(crate) mod test_proxy {
 
     /// One relayed connection's own controls.
     struct Connection {
+        closed: Mutex<bool>,
+        closed_signal: Condvar,
         stalled: AtomicBool,
         stalled_requests: Mutex<Vec<u8>>,
         drop_client: watch::Sender<bool>,
@@ -2515,19 +2517,22 @@ pub(crate) mod test_proxy {
                     let server = TcpStream::connect(REDIS_ADDR).await.unwrap();
                     let (release, released) = oneshot::channel();
                     let connection = Arc::new(Connection {
+                        closed: Mutex::new(false),
+                        closed_signal: Condvar::new(),
                         stalled: AtomicBool::new(false),
                         stalled_requests: Mutex::new(Vec::new()),
                         drop_client: watch::Sender::new(false),
                         release: Mutex::new(Some(release)),
                     });
-                    connections.lock().unwrap().push(connection.clone());
-                    tokio::spawn(relay(
-                        client,
-                        server,
-                        controls.clone(),
-                        connection,
-                        released,
-                    ));
+                    let mut connections = connections.lock().unwrap();
+                    let mut relay_controls = controls.clone();
+                    relay_controls.severed.mark_unchanged();
+                    connections.push(connection.clone());
+                    tokio::spawn(async move {
+                        relay(client, server, relay_controls, connection.clone(), released).await;
+                        *connection.closed.lock().unwrap() = true;
+                        connection.closed_signal.notify_all();
+                    });
                 }
             });
 
@@ -2555,7 +2560,24 @@ pub(crate) mod test_proxy {
 
         /// Closes every open connection, discarding what it holds, as a restarting server does.
         pub(crate) fn sever(&self) {
-            self.severed.send_modify(|generation| *generation += 1);
+            let connections = {
+                let connections = self.connections.lock().unwrap();
+                self.severed.send_modify(|generation| *generation += 1);
+                connections.clone()
+            };
+            tokio::task::block_in_place(|| {
+                for connection in connections {
+                    let (closed, _) = connection
+                        .closed_signal
+                        .wait_timeout_while(
+                            connection.closed.lock().unwrap(),
+                            std::time::Duration::from_secs(5),
+                            |closed| !*closed,
+                        )
+                        .unwrap();
+                    assert!(*closed, "proxy relay did not close after sever");
+                }
+            });
         }
 
         /// Discards the next request holding an `EXEC` and closes its connection, so Redis never
@@ -2641,7 +2663,6 @@ pub(crate) mod test_proxy {
         let (mut client_read, mut client_write) = client.into_split();
         let (mut server_read, mut server_write) = server.into_split();
         let mut severed = controls.severed.clone();
-        severed.mark_unchanged();
         let mut drop_client = connection.drop_client.subscribe();
 
         tokio::select! {
