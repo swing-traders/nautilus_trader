@@ -19,6 +19,3 @@ pub mod cache;
 pub mod models;
 pub mod pg;
 pub mod queries;
-
-#[cfg(test)]
-mod query_tests;

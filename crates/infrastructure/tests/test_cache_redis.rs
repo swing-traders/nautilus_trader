@@ -1852,4 +1852,95 @@ mod serial_tests {
         let mut adapter = adapter;
         adapter.flush().unwrap();
     }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_trader_flush_and_listing_isolate_all_persisted_collections() {
+        let _guard = redis_test_mutex().lock().await;
+        let adapter = get_redis_cache_adapter().await.unwrap();
+        let mut connection = adapter.database.con.clone();
+        let collections = [
+            "general:same",
+            "currencies:same",
+            "instruments:same",
+            "synthetics:same",
+            "accounts:same",
+            "orders:same",
+            "positions:same",
+            "actors:same",
+            "strategies:same",
+            "health:heartbeat",
+            "snapshots:orders:same",
+            "snapshots:positions:same",
+            "index:order_ids",
+            "index:order_position",
+            "index:order_client",
+            "index:orders",
+            "index:orders_open",
+            "index:orders_closed",
+            "index:orders_emulated",
+            "index:orders_inflight",
+            "index:positions",
+            "index:positions_open",
+            "index:positions_closed",
+            "future_collection:same",
+            "instance:same:general:same",
+        ];
+        for owner in ["A-001", "B-001"] {
+            for collection in collections {
+                let _: () = connection
+                    .set(format!("trader-{owner}:{collection}"), vec![0_u8, 255])
+                    .await
+                    .unwrap();
+            }
+        }
+        let owner_a = TraderId::from("A-001");
+        let owner_b = TraderId::from("B-001");
+        assert_eq!(adapter.traders().unwrap(), vec![owner_a, owner_b]);
+        assert_eq!(
+            adapter.flush_trader(&owner_a).unwrap(),
+            u64::try_from(collections.len()).unwrap()
+        );
+        for collection in collections {
+            assert!(
+                !connection
+                    .exists::<_, bool>(format!("trader-A-001:{collection}"))
+                    .await
+                    .unwrap()
+            );
+            let value: Vec<u8> = connection
+                .get(format!("trader-B-001:{collection}"))
+                .await
+                .unwrap();
+            assert_eq!(value, vec![0, 255]);
+        }
+        assert_eq!(adapter.traders().unwrap(), vec![owner_b]);
+        assert_eq!(adapter.flush_trader(&owner_a).unwrap(), 0);
+        assert_eq!(
+            adapter.flush_trader(&owner_b).unwrap(),
+            u64::try_from(collections.len()).unwrap()
+        );
+        assert!(adapter.traders().unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_trader_flush_orders_queued_writes_and_keeps_later_writes() {
+        let _guard = redis_test_mutex().lock().await;
+        let adapter = get_redis_cache_adapter().await.unwrap();
+        let owner = TraderId::from("test-trader");
+        adapter
+            .add("same".into(), Bytes::from_static(b"old"))
+            .unwrap();
+        assert_eq!(adapter.flush_trader(&owner).unwrap(), 1);
+        adapter
+            .add("same".into(), Bytes::from_static(b"new"))
+            .unwrap();
+        wait_until_async(
+            || async { adapter.load().unwrap().get("same") == Some(&Bytes::from_static(b"new")) },
+            Duration::from_secs(2),
+        )
+        .await;
+        assert_eq!(adapter.traders().unwrap(), vec![owner]);
+        assert_eq!(adapter.flush_trader(&owner).unwrap(), 1);
+        assert!(adapter.traders().unwrap().is_empty());
+    }
 }

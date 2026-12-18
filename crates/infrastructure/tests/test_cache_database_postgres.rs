@@ -1549,4 +1549,300 @@ mod serial_tests {
         pg_cache.flush().unwrap();
         pg_cache.close().unwrap();
     }
+
+    const TRADER_CACHE_TABLES: &[&str] = &[
+        "general",
+        "trader",
+        "account",
+        "account_event",
+        "client",
+        "strategy",
+        "currency",
+        "instrument",
+        "order",
+        "order_event",
+        "order_position_index",
+        "position",
+        "position_event",
+        "trade",
+        "quote",
+        "bar",
+        "signal",
+        "custom",
+    ];
+
+    async fn seed_trader_cache_rows(pg: &PgPool, owner: &str) {
+        for statement in [
+            "INSERT INTO trader (id) VALUES ($1)",
+            "INSERT INTO general VALUES ($1, 'same-id', decode('00ff', 'hex'))",
+            "INSERT INTO account VALUES ($1, 'same-id')",
+            "INSERT INTO client VALUES ($1, 'same-id')",
+            "INSERT INTO strategy (trader_id,id) VALUES ($1, 'same-id')",
+            "INSERT INTO currency (trader_id,id) VALUES ($1, 'same-id')",
+            "INSERT INTO instrument (trader_id,id,raw_symbol,base_currency,quote_currency,price_precision,price_increment,margin_init,margin_maint,ts_event,ts_init) VALUES ($1,'same-id','same-id','same-id','same-id',2,'0.01','0','0','0','0')",
+            r#"INSERT INTO "order" (trader_id,id,strategy_id,instrument_id,client_order_id,order_type,order_side,quantity,time_in_force,status,init_id,ts_init,ts_last) VALUES ($1,'same-id','S-001','same-id','same-id','MARKET','BUY','1','GTC','FILLED','same-id','0','0')"#,
+            "INSERT INTO order_event (trader_id,id,kind,strategy_id,instrument_id,client_order_id,client_id,currency,ts_event,ts_init) VALUES ($1,'same-id','malformed','S-001','same-id','same-id','same-id','same-id','0','0')",
+            "INSERT INTO order_position_index (trader_id,client_order_id,position_id) VALUES ($1,'same-id','same-id')",
+            "INSERT INTO position_event (trader_id,event_sequence,id,kind,strategy_id,instrument_id,client_order_id,venue_order_id,account_id,trade_id,currency,order_type,order_side,last_px,last_qty,liquidity_side,position_id,ts_event,ts_init) VALUES ($1,1,'same-id','malformed','S-001','same-id','same-id','same-id','same-id','same-id','same-id','MARKET','BUY','1','1','TAKER','same-id','0','0')",
+            "INSERT INTO position (trader_id,id,strategy_id,instrument_id,account_id,opening_order_id,entry,side,signed_qty,quantity,peak_qty,quote_currency,settlement_currency,avg_px_open,ts_opened,ts_init,ts_last) VALUES ($1,'same-id','S-001','same-id','same-id','same-id','BUY','LONG',1,'1','1','same-id','same-id',1,'0','0','0')",
+            "INSERT INTO account_event (trader_id,id,kind,account_id,base_currency,ts_event,ts_init) VALUES ($1,'same-id','malformed','same-id','same-id','0','0')",
+            "INSERT INTO trade (trader_id,id,instrument_id,price,quantity,ts_event,ts_init) VALUES ($1,1,'same-id','1','1','0','0')",
+            "INSERT INTO quote (trader_id,id,instrument_id,bid_price,ask_price,bid_size,ask_size,ts_event,ts_init) VALUES ($1,1,'same-id','1','2','1','1','0','0')",
+            "INSERT INTO bar (trader_id,id,instrument_id,step,bar_aggregation,price_type,aggregation_source,open,high,low,close,volume,ts_event,ts_init) VALUES ($1,1,'same-id',1,'MINUTE','LAST','EXTERNAL','1','2','0','1','1','0','0')",
+            "INSERT INTO signal (trader_id,id,name,value,ts_event,ts_init) VALUES ($1,1,'same-id',$1,'0','0')",
+            r#"INSERT INTO custom (trader_id,id,data_type,metadata,identifier,value,ts_event,ts_init) VALUES ($1,1,'Malformed','{}','same-id','{"broken":true}','0','0')"#,
+        ] {
+            sqlx::query(AssertSqlSafe(statement))
+                .bind(owner)
+                .execute(pg)
+                .await
+                .unwrap();
+        }
+    }
+
+    async fn stored_trader_rows(pg: &PgPool, owner: &str) -> Vec<(String, String)> {
+        let mut rows = Vec::new();
+        for table in TRADER_CACHE_TABLES {
+            let column = if *table == "trader" {
+                "id"
+            } else {
+                "trader_id"
+            };
+            let query = format!(
+                "SELECT row_to_json(t)::text FROM public.\"{table}\" t WHERE {column}=$1 ORDER BY 1"
+            );
+            for row in sqlx::query_scalar::<_, String>(AssertSqlSafe(query))
+                .bind(owner)
+                .fetch_all(pg)
+                .await
+                .unwrap()
+            {
+                rows.push(((*table).to_string(), row));
+            }
+        }
+        rows
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_trader_flush_is_atomic_across_all_tables_and_preserves_other_owner() {
+        use nautilus_model::identifiers::TraderId;
+        let pg = connect_test_pg(get_postgres_connect_options(None, None, None, None, None).into())
+            .await
+            .unwrap();
+        DatabaseQueries::truncate(&pg).await.unwrap();
+        seed_trader_cache_rows(&pg, "A-001").await;
+        seed_trader_cache_rows(&pg, "B-001").await;
+        sqlx::query("INSERT INTO chain VALUES (999,'unrelated')")
+            .execute(&pg)
+            .await
+            .unwrap();
+        let before_a = stored_trader_rows(&pg, "A-001").await;
+        let before_b = stored_trader_rows(&pg, "B-001").await;
+        assert_eq!(before_a.len(), 18);
+        assert_eq!(before_b.len(), 18);
+        sqlx::query("CREATE FUNCTION reject_trader_currency_delete() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'late flush failure'; END $$").execute(&pg).await.unwrap();
+        sqlx::query("CREATE TRIGGER reject_trader_currency_delete BEFORE DELETE ON currency FOR EACH ROW EXECUTE FUNCTION reject_trader_currency_delete()").execute(&pg).await.unwrap();
+        let error = DatabaseQueries::flush_trader(&pg, &TraderId::from("A-001"))
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("late flush failure"));
+        assert_eq!(stored_trader_rows(&pg, "A-001").await, before_a);
+        assert_eq!(stored_trader_rows(&pg, "B-001").await, before_b);
+        sqlx::query("DROP TRIGGER reject_trader_currency_delete ON currency")
+            .execute(&pg)
+            .await
+            .unwrap();
+        sqlx::query("DROP FUNCTION reject_trader_currency_delete()")
+            .execute(&pg)
+            .await
+            .unwrap();
+        assert_eq!(
+            DatabaseQueries::flush_trader(&pg, &TraderId::from("A-001"))
+                .await
+                .unwrap(),
+            18
+        );
+        assert!(stored_trader_rows(&pg, "A-001").await.is_empty());
+        assert_eq!(stored_trader_rows(&pg, "B-001").await, before_b);
+        assert_eq!(
+            DatabaseQueries::flush_trader(&pg, &TraderId::from("A-001"))
+                .await
+                .unwrap(),
+            0
+        );
+        let chain: String = sqlx::query_scalar("SELECT name FROM chain WHERE chain_id=999")
+            .fetch_one(&pg)
+            .await
+            .unwrap();
+        assert_eq!(chain, "unrelated");
+        DatabaseQueries::truncate(&pg).await.unwrap();
+        pg.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_trader_listing_and_scoped_reads_follow_persisted_owners() {
+        use nautilus_model::identifiers::TraderId;
+        let pg = connect_test_pg(get_postgres_connect_options(None, None, None, None, None).into())
+            .await
+            .unwrap();
+        DatabaseQueries::truncate(&pg).await.unwrap();
+        seed_trader_cache_rows(&pg, "A-001").await;
+        seed_trader_cache_rows(&pg, "B-001").await;
+        sqlx::query("INSERT INTO general VALUES ('C-001','orphan',decode('00ff','hex'))")
+            .execute(&pg)
+            .await
+            .unwrap();
+        assert_eq!(
+            DatabaseQueries::traders(&pg).await.unwrap(),
+            vec![
+                TraderId::from("A-001"),
+                TraderId::from("B-001"),
+                TraderId::from("C-001")
+            ]
+        );
+        for owner in ["A-001", "B-001"] {
+            let signals = DatabaseQueries::load_signals(&pg, &TraderId::from(owner), "same-id")
+                .await
+                .unwrap();
+            assert_eq!(signals.len(), 1);
+            assert_eq!(signals[0].value, owner);
+        }
+        assert_eq!(
+            DatabaseQueries::flush_trader(&pg, &TraderId::from("C-001"))
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            DatabaseQueries::flush_trader(&pg, &TraderId::from("A-001"))
+                .await
+                .unwrap(),
+            18
+        );
+        assert_eq!(
+            DatabaseQueries::traders(&pg).await.unwrap(),
+            vec![TraderId::from("B-001")]
+        );
+        DatabaseQueries::truncate(&pg).await.unwrap();
+        assert!(DatabaseQueries::traders(&pg).await.unwrap().is_empty());
+        pg.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_cache_owner_migration_copies_shared_rows_and_preserves_history_identity() {
+        use nautilus_core::UUID4;
+        use nautilus_infrastructure::sql::pg::{CacheOwnerAssignment, migrate_cache_owners};
+        let mut options = get_postgres_connect_options(None, None, None, None, None);
+        let admin = connect_test_pg(options.clone().into()).await.unwrap();
+        let database = format!("st47_{}", UUID4::new().to_string().replace('-', ""));
+        sqlx::query(AssertSqlSafe(format!("CREATE DATABASE {database}")))
+            .execute(&admin)
+            .await
+            .unwrap();
+        options.database = database.clone();
+        let pg = connect_test_pg(options.into()).await.unwrap();
+        sqlx::raw_sql(AssertSqlSafe(include_str!("../../../schema/sql/types.sql")))
+            .execute(&pg)
+            .await
+            .unwrap();
+        sqlx::raw_sql(AssertSqlSafe(include_str!("../src/sql/cache_st46.sql")))
+            .execute(&pg)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO trader(id) VALUES ('A-001'),('B-001')")
+            .execute(&pg)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO general VALUES ('A-001','same',decode('00ff','hex')),('B-001','same',decode('ff00','hex'))").execute(&pg).await.unwrap();
+        sqlx::query("INSERT INTO currency(id) VALUES ('USD')")
+            .execute(&pg)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO instrument(id,raw_symbol,base_currency,quote_currency,price_precision,price_increment,margin_init,margin_maint,ts_event,ts_init) VALUES ('SHARED','SHARED','USD','USD',2,'0.01','0','0','0','0')").execute(&pg).await.unwrap();
+        for sequence in [1_i64, 2] {
+            sqlx::query("INSERT INTO position_event(event_sequence,id,kind,trader_id,strategy_id,instrument_id,client_order_id,venue_order_id,account_id,trade_id,currency,order_type,order_side,last_px,last_qty,liquidity_side,position_id,ts_event,ts_init) VALUES ($1,'repeated-event','malformed',NULL,'S-001','SHARED','same-id','same-id','same-id','same-id','USD','MARKET','BUY','1','1','TAKER','same-position','0','0')").bind(sequence).execute(&pg).await.unwrap();
+        }
+        let owners = vec![
+            CacheOwnerAssignment {
+                table: "currency".into(),
+                key: "USD".into(),
+                traders: vec!["A-001".into(), "B-001".into()],
+            },
+            CacheOwnerAssignment {
+                table: "instrument".into(),
+                key: "SHARED".into(),
+                traders: vec!["A-001".into(), "B-001".into()],
+            },
+            CacheOwnerAssignment {
+                table: "position_event".into(),
+                key: "1".into(),
+                traders: vec!["A-001".into()],
+            },
+            CacheOwnerAssignment {
+                table: "position_event".into(),
+                key: "2".into(),
+                traders: vec!["B-001".into()],
+            },
+        ];
+        let mut connection = pg.acquire().await.unwrap();
+        assert!(
+            migrate_cache_owners(&mut connection, &owners[..3])
+                .await
+                .is_err()
+        );
+        let legacy_count: i64 = sqlx::query_scalar("SELECT count(*) FROM currency")
+            .fetch_one(&mut *connection)
+            .await
+            .unwrap();
+        assert_eq!(legacy_count, 1);
+        migrate_cache_owners(&mut connection, &owners)
+            .await
+            .unwrap();
+        for table in ["currency", "instrument"] {
+            let copied: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+                "SELECT trader_id FROM {table} ORDER BY trader_id"
+            )))
+            .fetch_all(&mut *connection)
+            .await
+            .unwrap();
+            assert_eq!(copied, vec!["A-001", "B-001"]);
+        }
+        let events: Vec<(String, i64, String)> = sqlx::query_as(
+            "SELECT trader_id,event_sequence,id FROM position_event ORDER BY event_sequence",
+        )
+        .fetch_all(&mut *connection)
+        .await
+        .unwrap();
+        assert_eq!(
+            events,
+            vec![
+                ("A-001".into(), 1, "repeated-event".into()),
+                ("B-001".into(), 2, "repeated-event".into())
+            ]
+        );
+        let documents: Vec<(String, Vec<u8>)> =
+            sqlx::query_as("SELECT trader_id,value FROM general ORDER BY trader_id")
+                .fetch_all(&mut *connection)
+                .await
+                .unwrap();
+        assert_eq!(
+            documents,
+            vec![
+                ("A-001".into(), vec![0, 255]),
+                ("B-001".into(), vec![255, 0])
+            ]
+        );
+        assert!(
+            migrate_cache_owners(&mut connection, &owners)
+                .await
+                .is_err()
+        );
+        drop(connection);
+        pg.close().await;
+        sqlx::query(AssertSqlSafe(format!("DROP DATABASE {database}")))
+            .execute(&admin)
+            .await
+            .unwrap();
+        admin.close().await;
+    }
 }

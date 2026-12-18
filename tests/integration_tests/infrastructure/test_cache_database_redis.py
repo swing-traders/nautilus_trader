@@ -1142,6 +1142,42 @@ class TestCacheDatabaseAdapter:
         assert result == {}
 
 
+
+    @pytest.mark.asyncio
+    async def test_trader_flush_and_listing_preserve_another_owner(self):
+        from nautilus_trader.model.identifiers import TraderId
+
+        other_id = TraderId("B-001")
+        other = CacheDatabaseAdapter(
+            trader_id=other_id,
+            instance_id=UUID4(),
+            serializer=MsgSpecSerializer(encoding=msgspec.msgpack, timestamps_as_str=True),
+            config=CacheConfig(database=DatabaseConfig()),
+        )
+        self.database.add("same", b"\x00\xff")
+        other.add("same", b"\xff\x00")
+        await eventually(lambda: self.database.load().get("same") == b"\x00\xff")
+        await eventually(lambda: other.load().get("same") == b"\xff\x00")
+        assert self.database.traders() == sorted([self.trader_id, other_id], key=str)
+        assert self.database.flush_trader(other_id) == 1
+        assert other.load() == {}
+        assert self.database.load() == {"same": b"\x00\xff"}
+        assert self.database.traders() == [self.trader_id]
+        assert self.database.flush_trader(other_id) == 0
+        assert self.database.flush_trader(self.trader_id) == 1
+        assert self.database.traders() == []
+        other.close()
+
+    @pytest.mark.asyncio
+    async def test_trader_flush_acknowledges_prior_write_and_preserves_later_write(self):
+        self.database.add("same", b"old")
+        assert self.database.flush_trader(self.trader_id) == 1
+        self.database.add("same", b"new")
+        await eventually(lambda: self.database.load().get("same") == b"new")
+        assert self.database.traders() == [self.trader_id]
+        assert self.database.flush_trader(self.trader_id) == 1
+        assert self.database.traders() == []
+
 @pytest.mark.xdist_group(name="redis_integration")
 class TestRedisCacheDatabaseIntegrity:
     def setup(self):
