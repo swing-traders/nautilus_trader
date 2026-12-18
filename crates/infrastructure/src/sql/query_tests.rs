@@ -78,7 +78,7 @@ impl WireDouble {
                 stream.set_nodelay(true).unwrap();
                 *active.lock().unwrap() = Some(stream.try_clone().unwrap());
                 records.lock().unwrap().connections += 1;
-                serve_connection(&mut stream, &records);
+                serve_connection(&mut stream, &records, &notifications);
                 records.lock().unwrap().closed += 1;
                 notifications.notify_one();
                 *active.lock().unwrap() = None;
@@ -253,7 +253,11 @@ fn resolve_types(stream: &mut TcpStream, sql: &str, types: &mut BTreeMap<String,
     message(stream, b'C', b"SELECT 1\0");
 }
 
-fn serve_connection(stream: &mut TcpStream, state: &Mutex<WireState>) {
+fn serve_connection(
+    stream: &mut TcpStream,
+    state: &Mutex<WireState>,
+    changed: &tokio::sync::Notify,
+) {
     if !startup(stream) {
         return;
     }
@@ -285,6 +289,7 @@ fn serve_connection(stream: &mut TcpStream, state: &Mutex<WireState>) {
                 &mut data,
                 &mut types,
                 &mut transaction_status,
+                changed,
             ),
             b'P' => {
                 let name = cstring(&mut data);
@@ -314,6 +319,7 @@ fn serve_connection(stream: &mut TcpStream, state: &Mutex<WireState>) {
                     .is_some_and(|prefix| statement.sql.starts_with(prefix));
                 records.statements.push(statement.clone());
                 drop(records);
+                changed.notify_one();
                 if fail {
                     message(
                         stream,
@@ -370,14 +376,10 @@ async fn timeout_discards_the_real_pooled_connection_without_a_late_commit() {
     let peer = WireDouble::new();
     let pool = peer.pool().await;
     peer.state.lock().unwrap().stall_delete = true;
-    assert!(
-        tokio::time::timeout(
-            Duration::from_millis(30),
-            DatabaseQueries::flush_trader(&pool, &TraderId::from("A-001"))
-        )
-        .await
-        .is_err()
-    );
+    let owner = TraderId::from("A-001");
+    let mut flush = Box::pin(DatabaseQueries::flush_trader(&pool, &owner));
+    wait_for_statement(&peer, &mut flush, "DELETE FROM public.").await;
+    drop(flush);
     peer.wait_closed().await;
     assert_eq!(pool.num_idle(), 0);
     assert_eq!(pool.size(), 0);
@@ -551,9 +553,15 @@ async fn exercise_writes(
             assert!(!bindings.is_empty(), stringify!($call));
             for statement in bindings {
                 let sql = statement.sql.trim_start();
-                let payload = ["order", "order_event", "position", "position_event"]
-                    .iter()
-                    .any(|table| sql.starts_with(&format!("INSERT INTO \"{table}\"")));
+                let payload = [
+                    "order",
+                    "order_event",
+                    "position",
+                    "position_event",
+                    "trader",
+                ]
+                .iter()
+                .any(|table| sql.starts_with(&format!("INSERT INTO \"{table}\"")));
                 assert_bound_owner(&statement, if payload { *payload_owner } else { *owner });
             }
         }};
@@ -676,6 +684,7 @@ fn simple_query(
     data: &mut &[u8],
     types: &mut BTreeMap<String, u32>,
     transaction_status: &mut u8,
+    changed: &tokio::sync::Notify,
 ) {
     let sql = cstring(data);
     if sql.trim_end_matches(';') == "BEGIN" {
@@ -688,6 +697,7 @@ fn simple_query(
         sql: sql.clone(),
         values: Vec::new(),
     });
+    changed.notify_one();
     if state
         .lock()
         .unwrap()
@@ -843,4 +853,79 @@ fn describe_statement(stream: &mut TcpStream, sql: &str, parameters: &[u8]) {
     } else {
         message(stream, b'n', &[]);
     }
+}
+
+async fn wait_for_statement<F: std::future::Future<Output = anyhow::Result<u64>>>(
+    peer: &WireDouble,
+    operation: &mut std::pin::Pin<Box<F>>,
+    prefix: &str,
+) {
+    let received = async {
+        loop {
+            let notified = peer.changed.notified();
+            if peer
+                .state
+                .lock()
+                .unwrap()
+                .statements
+                .iter()
+                .any(|statement| statement.sql.starts_with(prefix))
+            {
+                break;
+            }
+            notified.await;
+        }
+    };
+    tokio::select! {
+        biased;
+        result = tokio::time::timeout(Duration::from_secs(2), received) => result.unwrap(),
+        result = operation => panic!("flush returned before observing {prefix}: {result:?}"),
+    }
+}
+
+#[tokio::test]
+async fn failed_rollback_after_delete_or_commit_error_discards_the_connection() {
+    for prefix in ["DELETE FROM public.", "COMMIT"] {
+        let peer = WireDouble::new();
+        let pool = peer.pool().await;
+        peer.state.lock().unwrap().fail_sql = Some(prefix);
+        let owner = TraderId::from("A-001");
+        let mut flush = Box::pin(DatabaseQueries::flush_trader(&pool, &owner));
+        wait_for_statement(&peer, &mut flush, prefix).await;
+        peer.state.lock().unwrap().fail_sql = Some("ROLLBACK");
+        let error = tokio::time::timeout(Duration::from_secs(2), flush)
+            .await
+            .unwrap()
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("scripted transaction failure"), "{error}");
+        assert!(error.contains("rollback failed"), "{error}");
+        peer.wait_closed().await;
+        assert_eq!(pool.num_idle(), 0);
+        assert_eq!(pool.size(), 0);
+        pool.close().await;
+    }
+}
+
+#[tokio::test]
+async fn unobserved_commit_reply_discards_the_connection_without_claiming_a_count() {
+    let peer = WireDouble::new();
+    let pool = peer.pool().await;
+    let owner = TraderId::from("A-001");
+    let mut flush = Box::pin(DatabaseQueries::flush_trader(&pool, &owner));
+    wait_for_statement(&peer, &mut flush, "COMMIT").await;
+    drop(flush);
+    peer.wait_closed().await;
+    assert_eq!(pool.num_idle(), 0);
+    assert_eq!(pool.size(), 0);
+    assert!(
+        !peer
+            .state
+            .lock()
+            .unwrap()
+            .statements
+            .iter()
+            .any(|statement| statement.sql == "ROLLBACK")
+    );
+    pool.close().await;
 }
