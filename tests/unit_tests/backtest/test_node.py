@@ -37,6 +37,8 @@ from nautilus_trader.model.data import Bar
 from nautilus_trader.model.data import BarType
 from nautilus_trader.model.data import QuoteTick
 from nautilus_trader.model.identifiers import InstrumentId
+from nautilus_trader.model.instruments import CurrencyPair
+from nautilus_trader.model.instruments import Instrument
 from nautilus_trader.model.objects import Price
 from nautilus_trader.model.objects import Quantity
 from nautilus_trader.persistence.catalog import ParquetDataCatalog
@@ -1636,6 +1638,168 @@ class TestBacktestNodeStreaming:
             f"{capsule_chunk_count} capsule chunks (and {list_chunk_count} list chunks); "
             "list chunks must not be dropped"
         )
+
+
+class DefinitionRecorderActor(Actor):
+    """
+    Records the price increment in the cache as the run starts and at each quote.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.at_start: Price | None = None
+        self.at_quotes: list[Price] = []
+
+    def on_start(self) -> None:
+        self.at_start = self.cache.instrument(_AUDUSD_SIM.id).price_increment
+        self.subscribe_quote_ticks(_AUDUSD_SIM.id)
+
+    def on_quote_tick(self, tick: QuoteTick) -> None:
+        self.at_quotes.append(self.cache.instrument(_AUDUSD_SIM.id).price_increment)
+
+
+def audusd_definition(price_increment: str, ts_init: int) -> CurrencyPair:
+    values = CurrencyPair.to_dict(_AUDUSD_SIM)
+    values.update(price_increment=price_increment, ts_event=ts_init, ts_init=ts_init)
+    return CurrencyPair.from_dict(values)
+
+
+def run_dated_definitions_backtest(
+    tmp_path,
+    definitions: list[Instrument],
+    chunk_size: int | None,
+    start: int | None = None,
+    end: int | None = None,
+) -> tuple[DefinitionRecorderActor, BacktestResult]:
+    """
+    Run six one-minute quotes for AUD/USD.SIM over a catalog holding `definitions`.
+    """
+    catalog = setup_catalog(protocol="file", path=tmp_path / "catalog")
+    catalog.write_data(definitions)
+    catalog.write_data(
+        [
+            QuoteTick(
+                instrument_id=_AUDUSD_SIM.id,
+                bid_price=Price.from_str("0.67000"),
+                ask_price=Price.from_str("0.67010"),
+                bid_size=Quantity.from_int(1_000_000),
+                ask_size=Quantity.from_int(1_000_000),
+                ts_event=_STREAMING_START_NS + i * _ONE_MINUTE_NS,
+                ts_init=_STREAMING_START_NS + i * _ONE_MINUTE_NS,
+            )
+            for i in range(6)
+        ],
+    )
+    config = BacktestRunConfig(
+        engine=BacktestEngineConfig(logging=LoggingConfig(bypass_logging=True)),
+        venues=[
+            BacktestVenueConfig(
+                name="SIM",
+                oms_type="HEDGING",
+                account_type="MARGIN",
+                base_currency="USD",
+                starting_balances=["1000000 USD"],
+            ),
+        ],
+        data=[
+            BacktestDataConfig(
+                catalog_path=catalog.path,
+                catalog_fs_protocol=catalog.fs_protocol,
+                data_cls=QuoteTick,
+                instrument_id=_AUDUSD_SIM.id,
+            ),
+        ],
+        chunk_size=chunk_size,
+        start=start,
+        end=end,
+        raise_exception=True,
+    )
+    node_instance = BacktestNode(configs=[config])
+    node_instance.build()
+    actor = DefinitionRecorderActor()
+    node_instance.get_engine(config.id).add_actor(actor)
+    (result,) = node_instance.run()
+    return actor, result
+
+
+@pytest.mark.parametrize("chunk_size", [None, 1, 2, 100])
+class TestBacktestNodeDatedDefinitions:
+    def test_each_definition_takes_effect_at_its_own_time(self, tmp_path, chunk_size):
+        # Arrange: one change between two quotes, one on the timestamp of a quote
+        definitions = [
+            audusd_definition("0.00001", 0),
+            audusd_definition("0.00005", _STREAMING_START_NS + _ONE_MINUTE_NS + 1),
+            audusd_definition("0.00010", _STREAMING_START_NS + 4 * _ONE_MINUTE_NS),
+        ]
+
+        # Act
+        actor, _ = run_dated_definitions_backtest(tmp_path, definitions, chunk_size)
+
+        # Assert
+        assert actor.at_start == Price.from_str("0.00001")
+        assert [str(increment) for increment in actor.at_quotes] == [
+            "0.00001",
+            "0.00001",
+            "0.00005",
+            "0.00005",
+            "0.00010",
+            "0.00010",
+        ]
+
+    @pytest.mark.parametrize("bound_start", [True, False])
+    def test_run_starts_on_the_definition_in_force(self, tmp_path, chunk_size, bound_start):
+        # Arrange
+        definitions = [
+            audusd_definition("0.00001", 0),
+            audusd_definition("0.00005", _STREAMING_START_NS - _ONE_MINUTE_NS),
+            audusd_definition("0.00010", _STREAMING_START_NS + 3 * _ONE_MINUTE_NS),
+        ]
+
+        # Act
+        actor, result = run_dated_definitions_backtest(
+            tmp_path,
+            definitions,
+            chunk_size,
+            start=_STREAMING_START_NS if bound_start else None,
+        )
+
+        # Assert
+        assert actor.at_start == Price.from_str("0.00005")
+        assert [str(increment) for increment in actor.at_quotes] == ["0.00005"] * 3 + [
+            "0.00010",
+        ] * 3
+        assert result.backtest_start == _STREAMING_START_NS
+
+    def test_run_before_every_definition_starts_on_the_earliest(self, tmp_path, chunk_size):
+        # Arrange
+        definitions = [
+            audusd_definition("0.00005", _STREAMING_START_NS + 2 * _ONE_MINUTE_NS),
+            audusd_definition("0.00010", _STREAMING_START_NS + 4 * _ONE_MINUTE_NS),
+        ]
+
+        # Act
+        actor, _ = run_dated_definitions_backtest(tmp_path, definitions, chunk_size)
+
+        # Assert
+        assert actor.at_start == Price.from_str("0.00005")
+        assert [str(increment) for increment in actor.at_quotes] == ["0.00005"] * 4 + [
+            "0.00010",
+        ] * 2
+
+    def test_definition_after_the_last_record_leaves_an_open_end_alone(self, tmp_path, chunk_size):
+        # Arrange
+        last_quote_ns = _STREAMING_START_NS + 5 * _ONE_MINUTE_NS
+        definitions = [
+            audusd_definition("0.00001", 0),
+            audusd_definition("0.00005", last_quote_ns + _ONE_MINUTE_NS),
+        ]
+
+        # Act
+        actor, result = run_dated_definitions_backtest(tmp_path, definitions, chunk_size)
+
+        # Assert
+        assert [str(increment) for increment in actor.at_quotes] == ["0.00001"] * 6
+        assert result.backtest_end == last_quote_ns
 
 
 class ShutdownAfterQuotesActor(Actor):

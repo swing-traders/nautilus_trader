@@ -14,7 +14,9 @@
 # -------------------------------------------------------------------------------------------------
 
 import json
+from bisect import bisect_left
 from decimal import Decimal
+from operator import attrgetter
 
 import pandas as pd
 
@@ -72,6 +74,7 @@ from nautilus_trader.model.enums import oto_trigger_mode_from_str
 from nautilus_trader.model.identifiers import ClientId
 from nautilus_trader.model.identifiers import InstrumentId
 from nautilus_trader.model.identifiers import Venue
+from nautilus_trader.model.instruments import Instrument
 from nautilus_trader.model.objects import Currency
 from nautilus_trader.model.objects import Money
 from nautilus_trader.persistence.catalog.parquet import ParquetDataCatalog
@@ -110,6 +113,7 @@ class BacktestNode:
         self._engines: dict[str, BacktestEngine] = {}
         self._log_guard: nautilus_pyo3.LogGuard | LogGuard | None = None
         self._builders: dict[str, BacktestNodeBuilder] = {}
+        self._later_definitions: dict[str, list[Instrument]] = {}
         self._data_client_factories: dict[str, type[LiveDataClientFactory]] = {}
         self._download_actor: Actor | None = None
 
@@ -424,6 +428,8 @@ class BacktestNode:
             )
 
         # Add instruments
+        definitions: dict[InstrumentId, list[Instrument]] = {}
+
         for data_config in data_configs:
             if is_nautilus_class(data_config.data_type):
                 catalog = self.load_catalog(data_config)
@@ -434,13 +440,54 @@ class BacktestNode:
                     instrument_ids=(used_instrument_ids if len(used_instrument_ids) > 0 else None),
                 )
 
+                known_ids = set(definitions)
+
                 for instrument in instruments or []:
-                    if instrument.id not in engine.cache.instrument_ids():
-                        engine.add_instrument(instrument)
+                    if instrument.id not in known_ids:
+                        definitions.setdefault(instrument.id, []).append(instrument)
+
+        # The run opens on the definition in force, and each later one is data of the run
+        # which arrives at its own timestamp.
+        opening_ns = 0
+        later_definitions: list[Instrument] = []
+
+        if any(len(dated) > 1 for dated in definitions.values()):
+            opening_ns = self._get_opening_ns(run_config)
+
+        for dated in definitions.values():
+            dated.sort(key=attrgetter("ts_init"))
+            opened = [x for x in dated if x.ts_init <= opening_ns] or dated[:1]
+            engine.add_instrument(opened[-1])
+            later_definitions.extend(dated[len(opened) :])
+
+        later_definitions.sort(key=attrgetter("ts_init"))
+        self._later_definitions[run_config_id] = later_definitions
 
         self._build_data_clients(run_config_id)
 
         return engine
+
+    def _get_opening_ns(self, run_config: BacktestRunConfig) -> int:
+        # A run with no bound start opens on its first record
+        if run_config.start is not None:
+            return dt_to_unix_nanos(run_config.start)
+
+        openings = []
+
+        for data_config in run_config.data:
+            if data_config.start_time is not None:
+                openings.append(dt_to_unix_nanos(data_config.start_time))
+                continue
+
+            catalog = self.load_catalog(data_config)
+
+            for identifier in data_config.query["identifiers"] or [None]:
+                first = catalog.query_first_timestamp(data_config.data_type, identifier)
+
+                if first is not None:
+                    openings.append(dt_to_unix_nanos(first))
+
+        return min(openings, default=0)
 
     def _build_data_clients(self, run_config_id: str):
         engine = self._engines[run_config_id]
@@ -631,8 +678,32 @@ class BacktestNode:
         # seeded series until it delivers and report those which never do.
         undelivered_names: set[str] = set(subscription_names)
 
+        later_definitions = self._later_definitions.get(run_config_id, [])
+        delivered = 0
+
         def run_chunk(chunk_data: list[Data], chunk_end: str | int | None) -> None:
-            # Run the engine over one chunk of the stream
+            # Run the engine over one chunk of the stream, with the definitions which
+            # take effect inside the range it covers.
+            nonlocal delivered
+
+            chunk_end_ns = (
+                chunk_data[-1].ts_init if chunk_end is None else dt_to_unix_nanos(chunk_end)
+            )
+            due = delivered
+
+            while due < len(later_definitions) and later_definitions[due].ts_init <= chunk_end_ns:
+                due += 1
+
+            # A definition leads the records sharing its timestamp, and inserting in
+            # reverse keeps definitions which share one in their own order.
+            for instrument in reversed(later_definitions[delivered:due]):
+                chunk_data.insert(
+                    bisect_left(chunk_data, instrument.ts_init, key=attrgetter("ts_init")),
+                    instrument,
+                )
+
+            delivered = due
+
             engine.add_data(
                 data=chunk_data,
                 validate=False,  # Cannot validate mixed type stream
@@ -713,6 +784,13 @@ class BacktestNode:
         start: str | int | None = None,
         end: str | int | None = None,
     ) -> None:
+        # Definitions are added first so that each leads the records sharing its timestamp
+        later_definitions = self._later_definitions.get(run_config_id, [])
+        last_records_ns: list[int] = []
+
+        if later_definitions:
+            engine.add_data(data=later_definitions, validate=False, sort=False)
+
         # Load data - defer sorting until all data is loaded for better performance
         for config in data_configs:
             t0 = pd.Timestamp.now()
@@ -739,8 +817,15 @@ class BacktestNode:
 
             self._load_engine_data(engine=engine, result=result, sort=False)  # sort before run
 
+            if later_definitions:
+                last_records_ns.append(max(x.ts_init for x in result.data))
+
             t2 = pd.Timestamp.now()
             engine.logger.info(f"Engine load took {pd.Timedelta(t2 - t1)}s")
+
+        # An open run closes on its last record, never on a definition dated after it
+        if end is None and last_records_ns:
+            end = max(last_records_ns)
 
         engine.sort_data()
         engine.run(start=start, end=end, run_config_id=run_config_id)
