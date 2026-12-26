@@ -5249,7 +5249,7 @@ async fn test_request_instruments_without_credentials_uses_default_fee_rate() {
 
     assert!(!instruments.is_empty());
     for instrument in &instruments {
-        assert_eq!(instrument.maker_fee(), dec!(0.001));
-        assert_eq!(instrument.taker_fee(), dec!(0.001));
+        assert_eq!(instrument.maker_fee(), dec!(0.0002));
+        assert_eq!(instrument.taker_fee(), dec!(0.00055));
     }
 }

@@ -3223,8 +3223,9 @@ impl BybitHttpClient {
         Ok(Some(report))
     }
 
-    /// Fetches the account's fee rates for a product, or `None` where NT's default rate applies: a
-    /// client without credentials, or the demo service's refusal of derivatives fee rates.
+    /// Fetches the account's fee rates for a product, or `None` where definitions carry Bybit's
+    /// regular-user rate for the product: a client without credentials, or the demo service's
+    /// refusal of derivatives fee rates.
     async fn fetch_fee_map(
         &self,
         product_type: BybitProductType,
@@ -3271,8 +3272,14 @@ impl BybitHttpClient {
         }
     }
 
+    // Bybit's regular-user rates: https://www.bybit.com/en/help-center/article/Bybit-Fees-You-Need-to-Know
+    const REGULAR_DERIVATIVES_MAKER_FEE_RATE: &str = "0.0002";
+    const REGULAR_DERIVATIVES_TAKER_FEE_RATE: &str = "0.00055";
+    const REGULAR_SPOT_MAKER_FEE_RATE: &str = "0.001";
+    const REGULAR_SPOT_TAKER_FEE_RATE: &str = "0.001";
+
     /// Returns the fee rate a definition is stamped with: the account's own where the venue
-    /// states fee rates, else NT's documented default.
+    /// states fee rates, else Bybit's regular-user rate for the product.
     fn instrument_fee_rate(
         fee_map: Option<&AHashMap<Ustr, BybitFeeRate>>,
         product_type: BybitProductType,
@@ -3285,12 +3292,20 @@ impl BybitHttpClient {
                     product_type.as_ref().to_ascii_lowercase()
                 )
             }),
-            None => Ok(BybitFeeRate {
-                symbol,
-                taker_fee_rate: "0.001".to_string(),
-                maker_fee_rate: "0.001".to_string(),
-                base_coin: None,
-            }),
+            None => match product_type {
+                BybitProductType::Linear | BybitProductType::Inverse => Ok(BybitFeeRate {
+                    symbol,
+                    taker_fee_rate: Self::REGULAR_DERIVATIVES_TAKER_FEE_RATE.to_string(),
+                    maker_fee_rate: Self::REGULAR_DERIVATIVES_MAKER_FEE_RATE.to_string(),
+                    base_coin: None,
+                }),
+                BybitProductType::Spot | BybitProductType::Option => Ok(BybitFeeRate {
+                    symbol,
+                    taker_fee_rate: Self::REGULAR_SPOT_TAKER_FEE_RATE.to_string(),
+                    maker_fee_rate: Self::REGULAR_SPOT_MAKER_FEE_RATE.to_string(),
+                    base_coin: None,
+                }),
+            },
         }
     }
 
@@ -3336,7 +3351,8 @@ impl BybitHttpClient {
     }
 
     /// Classifies a rejected fee-rate request: the demo service's refusal of derivatives fee rates
-    /// yields the warning NT's default rate is used under, any other rejection is an error.
+    /// yields the warning under which definitions carry Bybit's regular-user rate for the product,
+    /// any other rejection is an error.
     fn fee_rate_rejection_warning(
         &self,
         product_type: BybitProductType,
@@ -5059,6 +5075,24 @@ mod tests {
                 assert!(error.contains(error_detail), "{error}");
             }
         }
+    }
+
+    #[rstest]
+    #[case(BybitProductType::Linear, "0.0002", "0.00055")]
+    #[case(BybitProductType::Inverse, "0.0002", "0.00055")]
+    #[case(BybitProductType::Spot, "0.001", "0.001")]
+    fn test_instrument_fee_rate_without_fee_map(
+        #[case] product_type: BybitProductType,
+        #[case] maker: &str,
+        #[case] taker: &str,
+    ) {
+        let symbol = Ustr::from("BTCUSDT");
+
+        let fee = BybitHttpClient::instrument_fee_rate(None, product_type, symbol).unwrap();
+
+        assert_eq!(fee.symbol, symbol);
+        assert_eq!(fee.maker_fee_rate, maker);
+        assert_eq!(fee.taker_fee_rate, taker);
     }
 
     #[rstest]
