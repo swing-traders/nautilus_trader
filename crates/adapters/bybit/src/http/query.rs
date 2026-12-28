@@ -22,9 +22,9 @@ use crate::common::{
     enums::{
         BybitAccountType, BybitBboSideType, BybitExecType, BybitInstrumentStatus,
         BybitKlineInterval, BybitMarginMode, BybitMarketUnit, BybitOpenOnly, BybitOptionType,
-        BybitOrderFilter, BybitOrderSide, BybitOrderStatus, BybitOrderType, BybitPositionIdx,
-        BybitPositionMode, BybitProductType, BybitSmpType, BybitStopOrderType, BybitTimeInForce,
-        BybitTpSlMode, BybitTriggerDirection, BybitTriggerType,
+        BybitOrderFilter, BybitOrderSide, BybitOrderType, BybitPositionIdx, BybitPositionMode,
+        BybitProductType, BybitSmpType, BybitStopOrderType, BybitTimeInForce, BybitTpSlMode,
+        BybitTriggerDirection, BybitTriggerType,
     },
     parse::opt_bool_as_int,
 };
@@ -773,9 +773,10 @@ pub struct BybitOrderHistoryParams {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[builder(setter(strip_option))]
     pub order_filter: Option<BybitOrderFilter>,
+    /// One order status, or several comma-separated.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[builder(setter(strip_option))]
-    pub order_status: Option<BybitOrderStatus>,
+    pub order_status: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[builder(setter(strip_option))]
     pub start_time: Option<i64>,

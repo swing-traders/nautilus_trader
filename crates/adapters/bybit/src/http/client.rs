@@ -93,8 +93,9 @@ use crate::common::{
     credential::{Credential, credential_env_vars},
     enums::{
         BybitAccountType, BybitBboSideType, BybitContractType, BybitEnvironment, BybitMarginMode,
-        BybitOpenOnly, BybitOrderFilter, BybitOrderSide, BybitOrderType, BybitPositionIdx,
-        BybitPositionMode, BybitProductType, BybitRepayStatus, BybitTpSlMode, BybitTriggerType,
+        BybitOpenOnly, BybitOrderFilter, BybitOrderSide, BybitOrderStatus, BybitOrderType,
+        BybitPositionIdx, BybitPositionMode, BybitProductType, BybitRepayStatus, BybitTpSlMode,
+        BybitTriggerType,
     },
     models::{BybitCursorListResponse, BybitErrorCheck, BybitResponseCheck},
     parse::{
@@ -123,6 +124,9 @@ impl<T, E: Display> BuilderResultExt<T> for Result<T, E> {
 
 const BYBIT_ORDER_REALTIME: &str = "/v5/order/realtime";
 const BYBIT_ORDER_HISTORY: &str = "/v5/order/history";
+
+/// Order history omits these statuses unless the request names them.
+const BYBIT_TERMINAL_ORDER_STATUSES: &str = "Cancelled,Rejected,Deactivated";
 
 /// Default Bybit REST API rate limit.
 ///
@@ -4481,7 +4485,23 @@ impl BybitHttpClient {
 
                 let mut total_history_orders = 0;
 
-                for order_filter in &order_filters {
+                // History omits orders that ended unfilled unless the request names their
+                // statuses; Demo history never returns them.
+                let is_demo = self
+                    .base_url()
+                    .starts_with(bybit_http_base_url(BybitEnvironment::Demo));
+                let order_statuses: &[Option<&str>] = if is_demo {
+                    &[None]
+                } else {
+                    &[None, Some(BYBIT_TERMINAL_ORDER_STATUSES)]
+                };
+
+                let history_passes: Vec<(Option<&str>, Option<BybitOrderFilter>)> = order_statuses
+                    .iter()
+                    .flat_map(|status| order_filters.iter().map(move |filter| (*status, *filter)))
+                    .collect();
+
+                for (order_status, order_filter) in &history_passes {
                     let mut cursor: Option<String> = None;
 
                     loop {
@@ -4521,6 +4541,10 @@ impl BybitHttpClient {
                         if let Some(end) = end {
                             history_params.end_time(end.timestamp_millis());
                         }
+
+                        if let Some(status) = order_status {
+                            history_params.order_status(*status);
+                        }
                         history_params.limit(page_limit as u32);
 
                         if let Some(c) = cursor {
@@ -4551,6 +4575,48 @@ impl BybitHttpClient {
                             break;
                         }
                     }
+                }
+
+                // Demo history never returns orders that ended unfilled; its recent-closed list does
+                if is_demo {
+                    let closed = self
+                        .inner
+                        .get_open_orders(
+                            product_type,
+                            symbol_param.clone(),
+                            None,
+                            settle_coin.clone(),
+                            None,
+                            None,
+                            Some(BybitOpenOnly::ClosedRecent),
+                            None,
+                            Some(50),
+                            None,
+                        )
+                        .await?;
+                    let remaining = remaining_limit.map_or(usize::MAX, |limit| {
+                        (limit as usize).saturating_sub(total_open_orders + total_history_orders)
+                    });
+                    all_orders.extend(
+                        closed
+                            .result
+                            .list
+                            .into_iter()
+                            .filter(|order| {
+                                !seen_order_ids.contains(&order.order_id)
+                                    && matches!(
+                                        order.order_status,
+                                        BybitOrderStatus::Canceled
+                                            | BybitOrderStatus::Rejected
+                                            | BybitOrderStatus::Deactivated
+                                    )
+                                    && order.created_time.parse::<i64>().is_ok_and(|created| {
+                                        start.is_none_or(|s| created >= s.timestamp_millis())
+                                            && end.is_none_or(|e| created <= e.timestamp_millis())
+                                    })
+                            })
+                            .take(remaining),
+                    );
                 }
 
                 all_orders

@@ -45,7 +45,7 @@ use nautilus_bybit::{
 use nautilus_common::{cache::InstrumentLookupError, testing::wait_until_async};
 use nautilus_model::{
     data::BarType,
-    enums::{OrderSide, OrderType, PositionSideSpecified, TimeInForce, TriggerType},
+    enums::{OrderSide, OrderStatus, OrderType, PositionSideSpecified, TimeInForce, TriggerType},
     identifiers::{AccountId, ClientOrderId, InstrumentId, Symbol},
     instruments::{CurrencyPair, Instrument, InstrumentAny},
     types::{Currency, Price, Quantity},
@@ -2169,6 +2169,118 @@ async fn test_request_order_status_reports_combines_orders_from_each_settle_coin
     assert!(
         order_ids.contains(&"open-order-2-USDC".to_string()),
         "Should contain open-order-2-USDC from USDC settle coin"
+    );
+}
+
+fn history_row(order_id: &str, status: &str, stop: bool) -> Value {
+    let mut row = load_test_data("http_get_orders_realtime.json")["result"]["list"][0].clone();
+    row["orderId"] = json!(order_id);
+    row["orderStatus"] = json!(status);
+    if stop {
+        row["orderType"] = json!("Market");
+        row["stopOrderType"] = json!("Stop");
+        row["triggerPrice"] = json!("3800.00");
+        row["triggerDirection"] = json!(2);
+    }
+    row
+}
+
+// Ordinary history returns a fill; history naming the ended statuses returns a cancelled and a
+// rejected limit and a deactivated stop.
+async fn handle_get_orders_history_by_status(query: Query<HashMap<String, String>>) -> Response {
+    let stop = query.get("orderFilter").map(String::as_str) == Some("StopOrder");
+    let list = match (query.get("orderStatus").map(String::as_str), stop) {
+        (None, false) => vec![history_row("ordinary-filled", "Filled", false)],
+        (Some("Cancelled,Rejected,Deactivated"), false) => vec![
+            history_row("named-cancelled", "Cancelled", false),
+            history_row("named-rejected", "Rejected", false),
+        ],
+        (Some("Cancelled,Rejected,Deactivated"), true) => {
+            vec![history_row("named-deactivated", "Deactivated", true)]
+        }
+        _ => vec![],
+    };
+    Json(json!({
+        "retCode": 0,
+        "retMsg": "OK",
+        "result": {"category": "linear", "list": list, "nextPageCursor": ""},
+        "retExtInfo": {},
+        "time": 1704470400123i64
+    }))
+    .into_response()
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_request_order_status_reports_reports_orders_history_returns_only_by_status() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = Router::new()
+        .route("/v5/market/time", get(handle_get_server_time))
+        .route("/v5/market/instruments-info", get(handle_get_instruments))
+        .route("/v5/account/fee-rate", get(handle_get_fee_rate))
+        .route("/v5/order/realtime", get(handle_get_orders_realtime))
+        .route(
+            "/v5/order/history",
+            get(handle_get_orders_history_by_status),
+        )
+        .with_state(TestServerState::default());
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    wait_for_server(addr, "/v5/market/time").await;
+
+    let client = BybitHttpClient::with_credentials(
+        "test_api_key".to_string(),
+        "test_api_secret".to_string(),
+        Some(format!("http://{addr}")),
+        60,
+        3,
+        1000,
+        10_000,
+        5_000,
+        None,
+    )
+    .unwrap();
+    for instrument in client
+        .request_instruments(BybitProductType::Linear, None, None)
+        .await
+        .unwrap()
+    {
+        client.cache_instrument(instrument);
+    }
+
+    let reports = client
+        .request_order_status_reports(
+            AccountId::from("BYBIT-UNIFIED"),
+            BybitProductType::Linear,
+            Some(InstrumentId::new(
+                Symbol::from("ETHUSDT-LINEAR"),
+                *BYBIT_VENUE,
+            )),
+            false,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let mut statuses: Vec<(String, OrderStatus)> = reports
+        .iter()
+        .map(|r| (r.venue_order_id.to_string(), r.order_status))
+        .collect();
+    statuses.sort();
+    assert_eq!(
+        statuses,
+        vec![
+            ("named-cancelled".to_string(), OrderStatus::Canceled),
+            ("named-deactivated".to_string(), OrderStatus::Canceled),
+            ("named-rejected".to_string(), OrderStatus::Rejected),
+            ("open-order-1".to_string(), OrderStatus::Accepted),
+            ("open-order-2".to_string(), OrderStatus::Accepted),
+            ("ordinary-filled".to_string(), OrderStatus::Filled),
+        ],
     );
 }
 
